@@ -42,6 +42,116 @@ export interface MarkersAndRouteResult {
   dispose: () => void;
 }
 
+const CASING_PROFILE: ReadonlyArray<[number, number]> = [
+  [-0.8, -0.18],
+  [-0.8, 0.02],
+  [-0.68, 0.05],
+  [0.68, 0.05],
+  [0.8, 0.02],
+  [0.8, -0.18],
+];
+
+const CORE_PROFILE: ReadonlyArray<[number, number]> = [
+  [-0.58, 0.05],
+  [-0.54, 0.24],
+  [-0.24, 0.34],
+  [0.24, 0.34],
+  [0.54, 0.24],
+  [0.58, 0.05],
+];
+
+function buildRouteRibbonGeometry(
+  curve: THREE.CatmullRomCurve3,
+  segments: number,
+  profile: ReadonlyArray<[number, number]>
+): THREE.BufferGeometry {
+  const ringCount = profile.length;
+  const stationCount = segments + 1;
+  const sideVertCount = stationCount * ringCount;
+  // Extra 2 center vertices for start/end caps
+  const positions = new Float32Array((sideVertCount + 2) * 3);
+  const indices: number[] = [];
+
+  const pos = new THREE.Vector3();
+  const tan = new THREE.Vector3();
+  const right = new THREE.Vector3();
+  const up = new THREE.Vector3();
+  const worldUp = new THREE.Vector3(0, 1, 0);
+
+  for (let i = 0; i <= segments; i++) {
+    const u = i / segments;
+    curve.getPointAt(u, pos);
+    curve.getTangentAt(u, tan);
+
+    right.crossVectors(tan, worldUp);
+    if (right.lengthSq() < 1e-6) {
+      right.set(1, 0, 0);
+    } else {
+      right.normalize();
+    }
+    up.crossVectors(right, tan).normalize();
+
+    const baseIdx = i * ringCount;
+    for (let j = 0; j < ringCount; j++) {
+      const [rx, uy] = profile[j];
+      const vOffset = (baseIdx + j) * 3;
+      positions[vOffset] = pos.x + right.x * rx + up.x * uy;
+      positions[vOffset + 1] = pos.y + right.y * rx + up.y * uy;
+      positions[vOffset + 2] = pos.z + right.z * rx + up.z * uy;
+    }
+
+    if (i === 0) {
+      const cOffset = sideVertCount * 3;
+      positions[cOffset] = pos.x;
+      positions[cOffset + 1] = pos.y;
+      positions[cOffset + 2] = pos.z;
+    } else if (i === segments) {
+      const cOffset = (sideVertCount + 1) * 3;
+      positions[cOffset] = pos.x;
+      positions[cOffset + 1] = pos.y;
+      positions[cOffset + 2] = pos.z;
+    }
+  }
+
+  for (let i = 0; i < segments; i++) {
+    const rowA = i * ringCount;
+    const rowB = (i + 1) * ringCount;
+    for (let j = 0; j < ringCount; j++) {
+      const jNext = (j + 1) % ringCount;
+      const a = rowA + j;
+      const b = rowA + jNext;
+      const aNext = rowB + j;
+      const bNext = rowB + jNext;
+      indices.push(a, b, aNext, b, bNext, aNext);
+    }
+  }
+
+  // Start cap (normal -tan) and end cap (normal +tan)
+  const startCenter = sideVertCount;
+  const endCenter = sideVertCount + 1;
+  const lastRow = segments * ringCount;
+  for (let j = 0; j < ringCount; j++) {
+    const jNext = (j + 1) % ringCount;
+    indices.push(startCenter, jNext, j);
+    indices.push(endCenter, lastRow + j, lastRow + jNext);
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+interface PinExtra {
+  haloBacking: THREE.Mesh;
+  badgeSprite: THREE.Sprite;
+  stemMat: THREE.MeshStandardMaterial;
+  headMat: THREE.MeshStandardMaterial;
+  haloMat: THREE.MeshBasicMaterial;
+  spriteMat: THREE.SpriteMaterial;
+}
+
 export function buildMarkersAndRoute(): MarkersAndRouteResult {
   const markersGroup = new THREE.Group();
   markersGroup.name = 'LandmarkMarkers';
@@ -50,18 +160,74 @@ export function buildMarkersAndRoute(): MarkersAndRouteResult {
   routeGroup.name = 'ActiveRoadmapRoute';
 
   const sharedDisposables: Array<{ dispose: () => void }> = [];
+  const badgeTextureCache = new Map<string, THREE.CanvasTexture>();
+
+  const getStopBadgeTexture = (label: string, isHotel: boolean): THREE.CanvasTexture | null => {
+    const key = isHotel ? 'hotel:H' : `stop:${label}`;
+    const existing = badgeTextureCache.get(key);
+    if (existing) return existing;
+    if (typeof document === 'undefined') return null;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.clearRect(0, 0, 128, 128);
+    ctx.beginPath();
+    ctx.arc(64, 64, 52, 0, Math.PI * 2);
+    ctx.fillStyle = isHotel ? '#064e3b' : '#0f172a';
+    ctx.fill();
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = isHotel ? '#34d399' : '#fbbf24';
+    ctx.stroke();
+
+    ctx.font = '800 58px system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = isHotel ? '#ecfdf5' : '#fef9c3';
+    ctx.fillText(label, 64, 68);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    badgeTextureCache.set(key, tex);
+    return tex;
+  };
+
+  // Pre-allocated scratch objects (zero allocations in update() and updateSelection())
+  const _pos = new THREE.Vector3();
+  const _tan = new THREE.Vector3();
+  const _left = new THREE.Vector3();
+  const _up = new THREE.Vector3();
+  const _worldUp = new THREE.Vector3(0, 1, 0);
+  const _scaleVec = new THREE.Vector3();
+  const _rotMat = new THREE.Matrix4();
+  const _instMat = new THREE.Matrix4();
+  const _tmpColor = new THREE.Color();
+  const _mutedColor = new THREE.Color('#475569');
 
   const stemGeo = new THREE.CylinderGeometry(0.11, 0.11, 3.8, 8);
   stemGeo.translate(0, 1.9, 0);
   const headGeo = new THREE.OctahedronGeometry(0.95, 0);
   const haloGeo = new THREE.RingGeometry(1.15, 1.65, 24);
   haloGeo.rotateX(-Math.PI / 2);
+  const haloBackingGeo = new THREE.RingGeometry(0.95, 1.92, 24);
+  haloBackingGeo.rotateX(-Math.PI / 2);
+  const haloBackingMat = new THREE.MeshBasicMaterial({
+    color: '#0f172a',
+    transparent: true,
+    opacity: 0.9,
+    side: THREE.DoubleSide,
+  });
   const hitGeo = new THREE.CylinderGeometry(2.6, 2.6, 7.2, 8);
   hitGeo.translate(0, 3.2, 0);
   const hitMat = new THREE.MeshBasicMaterial({ visible: false });
-  sharedDisposables.push(stemGeo, headGeo, haloGeo, hitGeo, hitMat);
+  sharedDisposables.push(stemGeo, headGeo, haloGeo, haloBackingGeo, haloBackingMat, hitGeo, hitMat);
 
   const pinRecords: PinRecord[] = [];
+  const pinExtras: PinExtra[] = [];
   const hitMeshes: THREE.Mesh[] = [];
 
   for (const lm of DALAT_LANDMARKS) {
@@ -90,23 +256,39 @@ export function buildMarkersAndRoute(): MarkersAndRouteResult {
       opacity: 0.55,
       side: THREE.DoubleSide,
     });
-    sharedDisposables.push(stemMat, headMat, haloMat);
+    const spriteMat = new THREE.SpriteMaterial({
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+    });
+    sharedDisposables.push(stemMat, headMat, haloMat, spriteMat);
 
     const stemMesh = new THREE.Mesh(stemGeo, stemMat);
     const headMesh = new THREE.Mesh(headGeo, headMat);
     headMesh.position.y = lm.isHotelOrigin ? 5.6 : 4.2;
     const haloRing = new THREE.Mesh(haloGeo, haloMat);
     haloRing.position.y = 0.28;
+    const haloBacking = new THREE.Mesh(haloBackingGeo, haloBackingMat);
+    haloBacking.position.y = 0.24;
+    haloBacking.visible = Boolean(lm.isHotelOrigin);
+
+    const badgeSprite = new THREE.Sprite(spriteMat);
+    badgeSprite.position.set(0, lm.isHotelOrigin ? 7.6 : 6.4, 0);
+    badgeSprite.scale.setScalar(lm.isHotelOrigin ? 2.7 : 2.4);
+    badgeSprite.renderOrder = 5;
+    badgeSprite.visible = false;
+
     if (lm.isHotelOrigin) {
-      stemMesh.scale.set(1.4, 1.38, 1.4);
-      headMesh.scale.setScalar(1.45);
+      stemMesh.scale.set(1.45, 1.42, 1.45);
+      headMesh.scale.setScalar(1.55);
       haloRing.scale.setScalar(1.6);
+      haloBacking.scale.setScalar(1.6);
     }
 
     const hitMesh = new THREE.Mesh(hitGeo, hitMat);
     hitMesh.userData = { landmarkId: lm.id };
 
-    root.add(stemMesh, headMesh, haloRing, hitMesh);
+    root.add(stemMesh, headMesh, haloBacking, haloRing, badgeSprite, hitMesh);
     markersGroup.add(root);
     hitMeshes.push(hitMesh);
 
@@ -119,6 +301,14 @@ export function buildMarkersAndRoute(): MarkersAndRouteResult {
       stemMesh,
       anchorWorldLocal: new THREE.Vector3(w.x, groundY + (lm.isHotelOrigin ? 7.2 : 5.6), w.z),
       baseY: groundY,
+    });
+    pinExtras.push({
+      haloBacking,
+      badgeSprite,
+      stemMat,
+      headMat,
+      haloMat,
+      spriteMat,
     });
   }
 
@@ -160,14 +350,36 @@ export function buildMarkersAndRoute(): MarkersAndRouteResult {
     travelerRing.material
   );
 
+  // Shared 3D directional chevron geometry & material (single InstancedMesh draw call)
+  const chevronShape = new THREE.Shape();
+  chevronShape.moveTo(0, 0.72);
+  chevronShape.lineTo(-0.62, -0.45);
+  chevronShape.lineTo(0, -0.1);
+  chevronShape.lineTo(0.62, -0.45);
+  chevronShape.closePath();
+
+  const chevronGeo = new THREE.ExtrudeGeometry(chevronShape, {
+    depth: 0.18,
+    bevelEnabled: false,
+  });
+  chevronGeo.translate(0, 0, -0.09);
+  chevronGeo.rotateX(Math.PI / 2);
+
+  const chevronMat = new THREE.MeshStandardMaterial({
+    color: '#fffbeb',
+    emissive: '#fef3c7',
+    emissiveIntensity: 0.65,
+    roughness: 0.3,
+    metalness: 0.05,
+  });
+  sharedDisposables.push(chevronGeo, chevronMat);
+
   // Dynamic active roadmap route meshes
   let routeTubeMesh: THREE.Mesh | null = null;
-  let routeGlowMesh: THREE.Mesh | null = null;
+  let routeCasingMesh: THREE.Mesh | null = null;
+  let chevronInstancedMesh: THREE.InstancedMesh | null = null;
+  let chevronCount = 0;
   let routeCurve: THREE.CatmullRomCurve3 | null = null;
-  let pulseBeads: THREE.Mesh[] = [];
-  const beadGeo = new THREE.SphereGeometry(0.45, 10, 10);
-  const beadMat = new THREE.MeshBasicMaterial({ color: '#fef9c3' });
-  sharedDisposables.push(beadGeo, beadMat);
 
   let activeStopIds = new Set<string>();
   let activeSelectedId: string | null = null;
@@ -179,16 +391,18 @@ export function buildMarkersAndRoute(): MarkersAndRouteResult {
       (routeTubeMesh.material as THREE.Material).dispose();
       routeTubeMesh = null;
     }
-    if (routeGlowMesh) {
-      routeGroup.remove(routeGlowMesh);
-      routeGlowMesh.geometry.dispose();
-      (routeGlowMesh.material as THREE.Material).dispose();
-      routeGlowMesh = null;
+    if (routeCasingMesh) {
+      routeGroup.remove(routeCasingMesh);
+      routeCasingMesh.geometry.dispose();
+      (routeCasingMesh.material as THREE.Material).dispose();
+      routeCasingMesh = null;
     }
-    for (const b of pulseBeads) {
-      routeGroup.remove(b);
+    if (chevronInstancedMesh) {
+      routeGroup.remove(chevronInstancedMesh);
+      chevronInstancedMesh.dispose();
+      chevronInstancedMesh = null;
+      chevronCount = 0;
     }
-    pulseBeads = [];
     routeCurve = null;
   };
 
@@ -200,42 +414,86 @@ export function buildMarkersAndRoute(): MarkersAndRouteResult {
     activeStopIds = new Set(stops.map((s) => s.id));
     activeSelectedId = selectedLandmarkId;
 
+    const stopOrderMap = new Map<string, number>();
+    let visitNum = 0;
+    for (const s of stops) {
+      if (s.isHotelOrigin) {
+        stopOrderMap.set(s.id, 0);
+      } else {
+        visitNum++;
+        stopOrderMap.set(s.id, visitNum);
+      }
+    }
+
     // Update pin visual states
-    for (const rec of pinRecords) {
+    for (let i = 0; i < pinRecords.length; i++) {
+      const rec = pinRecords[i];
+      const extra = pinExtras[i];
       const inRoute = activeStopIds.has(rec.landmark.id);
       const isSelected = rec.landmark.id === selectedLandmarkId;
-      const headMat = rec.headMesh.material as THREE.MeshStandardMaterial;
-      const haloMat = rec.haloRing.material as THREE.MeshBasicMaterial;
-      const catColor = new THREE.Color(CATEGORY_META[rec.landmark.category].color);
+      const headMat = extra.headMat;
+      const stemMat = extra.stemMat;
+      const haloMat = extra.haloMat;
 
       if (rec.landmark.isHotelOrigin) {
         headMat.color.set('#10b981');
         headMat.emissive.set('#059669');
-        headMat.emissiveIntensity = 1.1;
+        headMat.emissiveIntensity = 0.95;
+        stemMat.color.set('#f8fafc');
         haloMat.color.set('#34d399');
-        haloMat.opacity = 0.95;
-        rec.stemMesh.scale.set(1.4, 1.38, 1.4);
-        rec.headMesh.scale.setScalar(1.52);
+        haloMat.opacity = 0.98;
+        extra.haloBacking.visible = true;
+        rec.stemMesh.scale.set(1.45, 1.42, 1.45);
+        rec.headMesh.scale.setScalar(1.55);
+
+        const tex = getStopBadgeTexture('H', true);
+        extra.spriteMat.map = tex;
+        extra.spriteMat.needsUpdate = true;
+        extra.badgeSprite.visible = tex !== null;
       } else if (inRoute) {
+        const order = stopOrderMap.get(rec.landmark.id);
         headMat.color.set('#fbbf24');
         headMat.emissive.set('#d97706');
-        headMat.emissiveIntensity = isSelected ? 0.95 : 0.65;
-        haloMat.color.set('#fbbf24');
-        haloMat.opacity = 0.9;
-        rec.stemMesh.scale.set(1.25, 1.18, 1.25);
-        rec.headMesh.scale.setScalar(isSelected ? 1.48 : 1.28);
+        headMat.emissiveIntensity = isSelected ? 1.05 : 0.78;
+        stemMat.color.set('#f8fafc');
+        haloMat.color.set('#fde047');
+        haloMat.opacity = 0.96;
+        extra.haloBacking.visible = true;
+        rec.stemMesh.scale.set(1.3, 1.24, 1.3);
+        rec.headMesh.scale.setScalar(isSelected ? 1.52 : 1.34);
+
+        const tex = order !== undefined ? getStopBadgeTexture(String(order), false) : null;
+        extra.spriteMat.map = tex;
+        extra.spriteMat.needsUpdate = true;
+        extra.badgeSprite.visible = tex !== null;
+      } else if (isSelected) {
+        _tmpColor.set(CATEGORY_META[rec.landmark.category].color);
+        headMat.color.copy(_tmpColor);
+        headMat.emissive.copy(_tmpColor);
+        headMat.emissiveIntensity = 0.65;
+        stemMat.color.set('#cbd5e1');
+        haloMat.color.copy(_tmpColor);
+        haloMat.opacity = 0.78;
+        extra.haloBacking.visible = true;
+        rec.stemMesh.scale.set(1.0, 1.08, 1.0);
+        rec.headMesh.scale.setScalar(1.2);
+        extra.badgeSprite.visible = false;
       } else {
-        headMat.color.copy(catColor);
-        headMat.emissive.copy(catColor);
-        headMat.emissiveIntensity = isSelected ? 0.78 : 0.3;
-        haloMat.color.copy(catColor);
-        haloMat.opacity = isSelected ? 0.8 : 0.45;
-        rec.stemMesh.scale.set(1, isSelected ? 1.14 : 0.95, 1);
-        rec.headMesh.scale.setScalar(isSelected ? 1.28 : 0.92);
+        _tmpColor.set(CATEGORY_META[rec.landmark.category].color).lerp(_mutedColor, 0.55);
+        headMat.color.copy(_tmpColor);
+        headMat.emissive.copy(_tmpColor);
+        headMat.emissiveIntensity = 0.08;
+        stemMat.color.set('#64748b');
+        haloMat.color.copy(_tmpColor);
+        haloMat.opacity = 0.18;
+        extra.haloBacking.visible = false;
+        rec.stemMesh.scale.set(0.68, 0.65, 0.68);
+        rec.headMesh.scale.setScalar(0.62);
+        extra.badgeSprite.visible = false;
       }
     }
 
-    // Rebuild 3D glowing roadmap spline
+    // Rebuild 3D navigation route casing, core, and directional chevron instances
     clearDynamicRoute();
     if (!summary || summary.legs.length === 0) return;
 
@@ -257,36 +515,46 @@ export function buildMarkersAndRoute(): MarkersAndRouteResult {
     routeCurve = new THREE.CatmullRomCurve3(pts, false, 'catmullrom', 0.14);
     const tubularSegs = Math.min(420, Math.max(100, pts.length * 2));
 
-    // Inner bright golden route core (slightly thicker for crisp mobile visibility!)
-    const coreGeom = new THREE.TubeGeometry(routeCurve, tubularSegs, 0.56, 8, false);
+    // Dark obsidian casing beneath core (~38% wider) for crisp contrast over any terrain/mode
+    const casingGeom = buildRouteRibbonGeometry(routeCurve, tubularSegs, CASING_PROFILE);
+    const casingMat = new THREE.MeshStandardMaterial({
+      color: '#0f172a',
+      roughness: 0.85,
+      metalness: 0.08,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    routeCasingMesh = new THREE.Mesh(casingGeom, casingMat);
+    routeCasingMesh.name = 'RouteCasingMesh';
+    routeCasingMesh.renderOrder = 1;
+    routeGroup.add(routeCasingMesh);
+
+    // High-contrast golden-amber crowned core ribbon (moderate roughness, no white blowout)
+    const coreGeom = buildRouteRibbonGeometry(routeCurve, tubularSegs, CORE_PROFILE);
     const coreMat = new THREE.MeshStandardMaterial({
-      color: '#fde047',
+      color: '#fbbf24',
       emissive: '#f59e0b',
-      emissiveIntensity: 0.92,
-      roughness: 0.2,
-      metalness: 0.2,
+      emissiveIntensity: 0.55,
+      roughness: 0.36,
+      metalness: 0.12,
     });
     routeTubeMesh = new THREE.Mesh(coreGeom, coreMat);
+    routeTubeMesh.name = 'RouteCoreMesh';
+    routeTubeMesh.renderOrder = 2;
     routeGroup.add(routeTubeMesh);
 
-    // Outer translucent atmospheric halo tube
-    const glowGeom = new THREE.TubeGeometry(routeCurve, tubularSegs, 1.08, 8, false);
-    const glowMat = new THREE.MeshBasicMaterial({
-      color: '#fbbf24',
-      transparent: true,
-      opacity: 0.22,
-      depthWrite: false,
-    });
-    routeGlowMesh = new THREE.Mesh(glowGeom, glowMat);
-    routeGroup.add(routeGlowMesh);
+    // Directional 3D chevrons traveling Stop 1 -> Stop N in a single InstancedMesh draw call
+    chevronCount = Math.min(28, Math.max(8, Math.round(routeCurve.getLength() / 14)));
+    chevronInstancedMesh = new THREE.InstancedMesh(chevronGeo, chevronMat, chevronCount);
+    chevronInstancedMesh.name = 'RouteDirectionalChevrons';
+    chevronInstancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    chevronInstancedMesh.frustumCulled = false;
+    chevronInstancedMesh.renderOrder = 3;
+    routeGroup.add(chevronInstancedMesh);
 
-    // Directional pulse beads flowing from Stop 1 -> Stop N
-    const beadCount = Math.min(10, Math.max(3, summary.legs.length * 2));
-    for (let i = 0; i < beadCount; i++) {
-      const bead = new THREE.Mesh(beadGeo, beadMat);
-      routeGroup.add(bead);
-      pulseBeads.push(bead);
-    }
+    // Populate initial chevron transforms immediately so first rendered frame is positioned
+    update(0);
   };
 
   const setHoverChartPoint = (pt: { x: number; y: number; z: number } | null) => {
@@ -312,29 +580,57 @@ export function buildMarkersAndRoute(): MarkersAndRouteResult {
   };
 
   const update = (elapsed: number) => {
-    // Gentle floating bobbing & halo pulsing for pins
+    // Gentle floating bobbing & halo pulsing for pins (zero allocations)
     for (let i = 0; i < pinRecords.length; i++) {
       const rec = pinRecords[i];
+      const extra = pinExtras[i];
+      const isHotel = Boolean(rec.landmark.isHotelOrigin);
       const inRoute = activeStopIds.has(rec.landmark.id);
       const isSelected = rec.landmark.id === activeSelectedId;
-      const bob = Math.sin(elapsed * 2.4 + i * 0.65) * (inRoute || isSelected ? 0.36 : 0.14);
-      rec.headMesh.position.y = (inRoute ? 4.8 : 4.2) + bob;
-      rec.headMesh.rotation.y = elapsed * (inRoute ? 1.5 : 0.55) + i;
+      const isActive = isHotel || inRoute || isSelected;
 
-      const pulse = 1 + Math.sin(elapsed * 3.1 + i * 0.7) * (inRoute ? 0.18 : 0.08);
-      rec.haloRing.scale.setScalar(inRoute ? pulse * 1.25 : pulse);
+      const bob = Math.sin(elapsed * 2.4 + i * 0.65) * (isActive ? 0.34 : 0.06);
+      const baseHeadY = isHotel ? 5.6 : inRoute ? 4.8 : isSelected ? 4.2 : 3.1;
+      rec.headMesh.position.y = baseHeadY + bob;
+      rec.headMesh.rotation.y = elapsed * (isActive ? 1.45 : 0.45) + i;
+
+      if (extra.badgeSprite.visible) {
+        extra.badgeSprite.position.y = rec.headMesh.position.y + (isHotel ? 2.1 : 1.85);
+      }
+
+      const pulse = 1 + Math.sin(elapsed * 3.1 + i * 0.7) * (isActive ? 0.16 : 0.05);
+      const haloScale = isActive ? pulse * 1.28 : pulse * 0.72;
+      rec.haloRing.scale.setScalar(haloScale);
+      if (extra.haloBacking.visible) {
+        extra.haloBacking.scale.setScalar(haloScale);
+      }
     }
 
-    // Animate traveling route beads showing travel direction Stop 1 -> Stop N
-    if (routeCurve && pulseBeads.length > 0) {
-      const speed = 0.09;
-      for (let i = 0; i < pulseBeads.length; i++) {
-        const u = (elapsed * speed + i / pulseBeads.length) % 1;
-        const p = routeCurve.getPointAt(u);
-        pulseBeads[i].position.set(p.x, p.y + 0.18, p.z);
-        const s = 0.8 + Math.sin(elapsed * 6 + i) * 0.25;
-        pulseBeads[i].scale.setScalar(s);
+    // Animate traveling 3D directional chevrons from Stop 1 -> Stop N (zero allocations)
+    if (routeCurve && chevronInstancedMesh && chevronCount > 0) {
+      const speed = 0.065;
+      for (let i = 0; i < chevronCount; i++) {
+        const u = (elapsed * speed + i / chevronCount) % 1;
+        routeCurve.getPointAt(u, _pos);
+        routeCurve.getTangentAt(u, _tan);
+
+        _left.crossVectors(_worldUp, _tan);
+        if (_left.lengthSq() < 1e-6) {
+          _left.set(1, 0, 0);
+        } else {
+          _left.normalize();
+        }
+        _up.crossVectors(_tan, _left).normalize();
+
+        _rotMat.makeBasis(_left, _up, _tan);
+        _pos.addScaledVector(_up, 0.46);
+
+        const s = 0.92 + Math.sin(elapsed * 4.5 + i * 0.9) * 0.12;
+        _scaleVec.set(s, s, s);
+        _instMat.copy(_rotMat).scale(_scaleVec).setPosition(_pos);
+        chevronInstancedMesh.setMatrixAt(i, _instMat);
       }
+      chevronInstancedMesh.instanceMatrix.needsUpdate = true;
     }
 
     if (tourTraveler.visible) {
@@ -345,7 +641,13 @@ export function buildMarkersAndRoute(): MarkersAndRouteResult {
 
   const dispose = () => {
     clearDynamicRoute();
-    sharedDisposables.forEach((d) => d.dispose());
+    for (const d of sharedDisposables) {
+      d.dispose();
+    }
+    for (const tex of badgeTextureCache.values()) {
+      tex.dispose();
+    }
+    badgeTextureCache.clear();
   };
 
   return {

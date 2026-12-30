@@ -40,6 +40,7 @@ let telemetry: CameraTelemetry = {
   is2D: false,
   isFlipped180: false,
   isAutoRotate: false,
+  interactionMode: 'pan',
 };
 
 function getStops(): Landmark[] {
@@ -253,6 +254,7 @@ ui = new AppUI(uiRoot, labelsLayer, {
     telemetry = { ...telemetry, isAutoRotate: next };
     ui.updateTelemetry(telemetry);
   },
+  onToggleInteractionMode: () => handleToggleInteractionMode(),
   onResetView: () => sceneManager.resetView(),
   onStartTour: () => {
     if (sceneManager.startTour()) {
@@ -339,12 +341,28 @@ ui = new AppUI(uiRoot, labelsLayer, {
   },
 });
 
+function handleToggleInteractionMode(): void {
+  const nextMode = sceneManager.toggleInteractionMode();
+  telemetry = { ...telemetry, interactionMode: nextMode };
+  ui.updateTelemetry(telemetry);
+  ui.showToast(
+    nextMode === 'pan'
+      ? '✋ Chế độ Lia: kéo 1 ngón / chuột trái để di chuyển'
+      : '🔄 Chế độ Xoay: kéo 1 ngón / chuột trái để xoay 3D'
+  );
+}
+
 sceneManager = new DalatSceneManager(canvasContainer, {
   onPinClick: (id) => {
     if (quickSelectMode) toggleStop(id);
     else {
       selectedLandmarkId = id;
       syncAll(false);
+    }
+  },
+  onCanvasInteract: () => {
+    if (ui.collapseMobileSheetQuietly()) {
+      sceneManager.setMobileSheetMode('peek', false);
     }
   },
   onLabelsUpdate: (pins, legs) => {
@@ -380,6 +398,8 @@ window.addEventListener('keydown', (e) => {
   } else if (e.key === '2' || e.key === '3') {
     const is2D = sceneManager.toggleTilt2D3D();
     ui.showToast(is2D ? '📐 Góc nhìn 2D' : '⛰ Góc nhìn 3D');
+  } else if (e.key === 'm' || e.key === 'M') {
+    handleToggleInteractionMode();
   } else if (e.key === 'Escape') {
     selectedLandmarkId = null;
     syncAll(false);

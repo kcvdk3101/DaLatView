@@ -80,6 +80,7 @@ export interface AppUIHandlers {
   onToggleTilt2D3D: () => void;
   onToggleFlip180: () => void;
   onToggleAutoRotate: () => void;
+  onToggleInteractionMode: () => void;
   onResetView: () => void;
   onStartTour: () => void;
   onTogglePauseTour: () => void;
@@ -112,6 +113,8 @@ export class AppUI {
 
   private pinElements = new Map<string, HTMLButtonElement>();
   private legElements: HTMLDivElement[] = [];
+  private leaderSvg: SVGSVGElement | null = null;
+  private pinLeaderElements = new Map<string, { line: SVGLineElement; dot: SVGCircleElement }>();
 
   private topBarEl!: HTMLElement;
   private leftPanelEl!: HTMLElement;
@@ -287,7 +290,14 @@ export class AppUI {
     // Mobile & Tablet Floating Quick Map Controls (right edge, thumb-reachable + Zoom ＋/－!)
     this.mobileQuickHudEl = document.createElement('div');
     this.mobileQuickHudEl.className = 'mobile-quick-hud';
-    const hudBtns: Array<{ text: string; title: string; role?: string; onClick: () => void }> = [
+    const hudBtns: Array<{ text: string; title: string; role?: string; active?: boolean; onClick: () => void }> = [
+      {
+        text: '✋',
+        title: 'Chuyển thao tác 1 ngón: Lia bản đồ ↔ Xoay 3D',
+        role: 'm-interact',
+        active: true,
+        onClick: () => this.handlers.onToggleInteractionMode(),
+      },
       { text: '＋', title: 'Phóng to sa bàn', onClick: () => this.handlers.onZoomBy(0.76) },
       { text: '－', title: 'Thu nhỏ sa bàn', onClick: () => this.handlers.onZoomBy(1.28) },
       { text: 'B', title: 'Hướng Bắc', onClick: () => this.handlers.onSnapCardinal('N') },
@@ -299,6 +309,7 @@ export class AppUI {
     hudBtns.forEach((b) => {
       const btn = document.createElement('button');
       btn.className = 'hud-circle-btn glass-panel';
+      if (b.active) btn.classList.add('active');
       btn.title = b.title;
       btn.textContent = b.text;
       if (b.role) btn.dataset.role = b.role;
@@ -437,6 +448,16 @@ export class AppUI {
     });
   }
 
+  public collapseMobileSheetQuietly(): boolean {
+    if (window.innerWidth < 1024 && this.mobileSheetMode === 'half') {
+      this.mobileTab = 'map';
+      this.mobileSheetMode = 'peek';
+      this.syncResponsiveClasses();
+      return true;
+    }
+    return false;
+  }
+
   public setMobileTab(tab: MobileTab): void {
     if (tab === 'map') {
       this.mobileTab = 'map';
@@ -478,6 +499,13 @@ export class AppUI {
     this.compassNeedleEl.className = 'compass-needle';
     dial.appendChild(this.compassNeedleEl);
     dial.onclick = () => this.handlers.onSnapCardinal('N');
+
+    const interactBtn = document.createElement('button');
+    interactBtn.className = 'gimbal-btn gimbal-mode-btn active';
+    interactBtn.dataset.role = 'interact-mode';
+    interactBtn.title = 'Chuyển thao tác kéo 1 ngón / chuột trái: Lia bản đồ ↔ Xoay 3D (Phím M)';
+    interactBtn.textContent = '✋ Lia';
+    interactBtn.onclick = () => this.handlers.onToggleInteractionMode();
 
     const zoomIn = document.createElement('button');
     zoomIn.className = 'gimbal-btn';
@@ -535,7 +563,20 @@ export class AppUI {
     resetBtn.textContent = '⌂ Toàn cảnh';
     resetBtn.onclick = () => this.handlers.onResetView();
 
-    this.gimbalEl.append(dial, zoomIn, zoomOut, rotLeft, rotRight, sep1, tiltBtn, flipBtn, sep2, autoBtn, resetBtn);
+    this.gimbalEl.append(
+      dial,
+      interactBtn,
+      zoomIn,
+      zoomOut,
+      rotLeft,
+      rotRight,
+      sep1,
+      tiltBtn,
+      flipBtn,
+      sep2,
+      autoBtn,
+      resetBtn
+    );
   }
 
   public showToast(msg: string): void {
@@ -1256,6 +1297,20 @@ export class AppUI {
     flipBtn.textContent = t.isFlipped180 ? '🗺 Về 3D' : '🔄 Lật 180°';
     autoBtn.classList.toggle('active', t.isAutoRotate);
 
+    const interactBtn = this.gimbalEl.querySelector('[data-role="interact-mode"]') as HTMLButtonElement | null;
+    if (interactBtn) {
+      const isPan = t.interactionMode === 'pan';
+      interactBtn.classList.toggle('active', isPan);
+      interactBtn.textContent = isPan ? '✋ Lia' : '🔄 Xoay';
+    }
+
+    const mInteract = this.mobileQuickHudEl.querySelector('[data-role="m-interact"]') as HTMLButtonElement | null;
+    if (mInteract) {
+      const isPan = t.interactionMode === 'pan';
+      mInteract.classList.toggle('active', isPan);
+      mInteract.textContent = isPan ? '✋' : '🔄';
+    }
+
     const mTilt = this.mobileQuickHudEl.querySelector('[data-role="m-tilt"]') as HTMLButtonElement | null;
     const mFlip = this.mobileQuickHudEl.querySelector('[data-role="m-flip"]') as HTMLButtonElement | null;
     if (mTilt) {
@@ -1286,21 +1341,22 @@ export class AppUI {
     }
     this.labelsLayer.style.display = 'block';
 
-    const sortedPins = [...pins].sort((a, b) => {
-      const score = (p: ProjectedPinLabel) =>
-        (p.isHotel ? 2000 : 0) +
-        (p.stopIndex !== null ? 1000 - p.stopIndex : 0) +
-        (p.isSelected ? 500 : 0) -
-        p.distanceToCamera * 0.1;
-      return score(b) - score(a);
-    });
+    if (!this.leaderSvg) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('class', 'label-leaders-svg');
+      svg.setAttribute('aria-hidden', 'true');
+      this.labelsLayer.insertBefore(svg, this.labelsLayer.firstChild);
+      this.leaderSvg = svg;
+    }
 
     const isCompactScreen = window.innerWidth < 768;
-    const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
-    const overlaps = (box: { x1: number; y1: number; x2: number; y2: number }) =>
+    const layout = computeProjectedPinLayout(pins, isCompactScreen);
+    const placedBoxes: LabelBox[] = [];
+    const overlaps = (box: LabelBox) =>
       placedBoxes.some((b) => box.x1 < b.x2 && box.x2 > b.x1 && box.y1 < b.y2 && box.y2 > b.y1);
 
-    for (const p of sortedPins) {
+    for (const item of layout) {
+      const { pin: p, drawX, drawY, compact, hidden, needsLeader, labelHeight, box } = item;
       let el = this.pinElements.get(p.id);
       if (!el) {
         el = document.createElement('button');
@@ -1317,58 +1373,34 @@ export class AppUI {
         this.labelsLayer.appendChild(el);
         this.pinElements.set(p.id, el);
       }
-      if (!p.visible) {
+
+      let leader = this.pinLeaderElements.get(p.id);
+      if (!leader) {
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        line.setAttribute('class', 'pin-leader-line');
+        const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        dot.setAttribute('class', 'pin-leader-dot');
+        dot.setAttribute('r', '2.6');
+        this.leaderSvg.appendChild(line);
+        this.leaderSvg.appendChild(dot);
+        leader = { line, dot };
+        this.pinLeaderElements.set(p.id, leader);
+      }
+
+      if (!p.visible || hidden) {
         el.style.display = 'none';
+        leader.line.style.display = 'none';
+        leader.dot.style.display = 'none';
         continue;
       }
 
-      const preferCompact = isCompactScreen && !p.isHotel && !p.isSelected;
-      const estW = p.isHotel
-        ? (isCompactScreen ? 102 : 146)
-        : preferCompact
-          ? 24
-          : Math.max(76, p.shortName.length * 6.5 + (p.stopIndex !== null ? 30 : 20));
-      const estH = 24;
-      let drawX = p.x;
-      let drawY = p.y;
-      let compact = preferCompact;
-
-      const offsets: Array<[number, number]> = preferCompact
-        ? [[0, 0]]
-        : [
-            [0, 0],
-            [0, -24],
-            [0, 24],
-            [48, -14],
-            [-48, -14],
-            [0, -46],
-          ];
-
-      let placed = false;
-      for (const [ox, oy] of offsets) {
-        const cx = p.x + ox;
-        const cy = p.y + oy;
-        const box = { x1: cx - estW / 2 - 2, y1: cy - estH - 2, x2: cx + estW / 2 + 2, y2: cy + 2 };
-        if (!overlaps(box)) {
-          drawX = cx;
-          drawY = cy;
-          placedBoxes.push(box);
-          placed = true;
-          break;
-        }
-      }
-
-      if (!placed && !p.isHotel) {
-        compact = true;
-        const r = p.stopIndex !== null ? 13 : 9;
-        placedBoxes.push({ x1: p.x - r, y1: p.y - r * 2, x2: p.x + r, y2: p.y });
-      }
+      if (box) placedBoxes.push(box);
 
       el.style.display = 'inline-flex';
       el.style.left = `${drawX.toFixed(1)}px`;
       el.style.top = `${drawY.toFixed(1)}px`;
       el.style.zIndex = String(
-        p.isHotel ? 24 : p.stopIndex ? (compact ? 14 : 18) : p.isSelected ? 16 : compact ? 4 : 8
+        p.isHotel ? 24 : p.isSelected ? 20 : p.stopIndex !== null ? (compact ? 14 : 18) : compact ? 4 : 8
       );
       el.classList.toggle('hotel-pin', p.isHotel);
       el.classList.toggle('in-route', !p.isHotel && p.stopIndex !== null);
@@ -1395,6 +1427,31 @@ export class AppUI {
           el.innerHTML = `<span class="pin-dot" style="background:${catColor}"></span><span>${p.shortName}</span>`;
         }
       }
+
+      if (needsLeader) {
+        const startY = drawY <= p.y ? drawY : drawY - labelHeight;
+        const strokeColor = p.isHotel
+          ? '#34d399'
+          : p.isSelected
+            ? '#38bdf8'
+            : p.stopIndex !== null
+              ? '#fde047'
+              : '#e2e8f0';
+        leader.line.setAttribute('x1', drawX.toFixed(1));
+        leader.line.setAttribute('y1', startY.toFixed(1));
+        leader.line.setAttribute('x2', p.x.toFixed(1));
+        leader.line.setAttribute('y2', p.y.toFixed(1));
+        leader.line.setAttribute('stroke', strokeColor);
+        leader.line.style.display = 'inline';
+
+        leader.dot.setAttribute('cx', p.x.toFixed(1));
+        leader.dot.setAttribute('cy', p.y.toFixed(1));
+        leader.dot.setAttribute('fill', strokeColor);
+        leader.dot.style.display = 'inline';
+      } else {
+        leader.line.style.display = 'none';
+        leader.dot.style.display = 'none';
+      }
     }
 
     while (this.legElements.length < legs.length) {
@@ -1409,7 +1466,7 @@ export class AppUI {
         div.style.display = 'none';
         return;
       }
-      const box = { x1: leg.x - 36, y1: leg.y - 9, x2: leg.x + 36, y2: leg.y + 9 };
+      const box: LabelBox = { x1: leg.x - 36, y1: leg.y - 9, x2: leg.x + 36, y2: leg.y + 9 };
       if (overlaps(box)) {
         div.style.display = 'none';
         return;
@@ -1421,4 +1478,182 @@ export class AppUI {
       if (div.textContent !== leg.text) div.textContent = leg.text;
     });
   }
+}
+
+export interface LabelBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface ProjectedPinLayoutItem {
+  pin: ProjectedPinLabel;
+  drawX: number;
+  drawY: number;
+  compact: boolean;
+  hidden: boolean;
+  needsLeader: boolean;
+  labelHeight: number;
+  box: LabelBox | null;
+}
+
+const FULL_STAGGER_OFFSETS: ReadonlyArray<[number, number]> = [
+  [0, 0],
+  [0, -38],
+  [0, 38],
+  [0, -76],
+  [0, 76],
+  [0, -114],
+  [68, -38],
+  [-68, -38],
+  [68, 38],
+  [-68, 38],
+  [0, 114],
+];
+
+const COMPACT_STAGGER_OFFSETS: ReadonlyArray<[number, number]> = [
+  [0, 0],
+  [0, -36],
+  [0, 36],
+  [36, 0],
+  [-36, 0],
+  [36, -36],
+  [-36, -36],
+  [36, 36],
+  [-36, 36],
+  [0, -72],
+  [0, 72],
+  [72, 0],
+  [-72, 0],
+];
+
+export function computeProjectedPinLayout(
+  pins: ProjectedPinLabel[],
+  isCompactScreen: boolean
+): ProjectedPinLayoutItem[] {
+  const score = (p: ProjectedPinLabel) =>
+    (p.isHotel ? 4000 : 0) +
+    (p.isSelected ? 2000 : 0) +
+    (p.stopIndex !== null ? 1000 - p.stopIndex : 0) -
+    p.distanceToCamera * 0.1;
+
+  const sortedPins = [...pins].sort((a, b) => score(b) - score(a));
+  const placedBoxes: LabelBox[] = [];
+  const padX = 6;
+  const padY = 4;
+
+  const overlaps = (box: LabelBox) =>
+    placedBoxes.some((b) => box.x1 < b.x2 && box.x2 > b.x1 && box.y1 < b.y2 && box.y2 > b.y1);
+
+  const makeBox = (cx: number, cy: number, w: number, h: number): LabelBox => ({
+    x1: cx - w / 2 - padX,
+    y1: cy - h - padY,
+    x2: cx + w / 2 + padX,
+    y2: cy + padY,
+  });
+
+  const results: ProjectedPinLayoutItem[] = [];
+
+  for (const p of sortedPins) {
+    if (!p.visible) {
+      results.push({
+        pin: p,
+        drawX: p.x,
+        drawY: p.y,
+        compact: false,
+        hidden: true,
+        needsLeader: false,
+        labelHeight: 26,
+        box: null,
+      });
+      continue;
+    }
+
+    const preferCompact = isCompactScreen && !p.isHotel && !p.isSelected;
+    const fullW = p.isHotel
+      ? (isCompactScreen ? 108 : 162)
+      : Math.max(82, Math.ceil(p.shortName.length * 7.2) + (p.stopIndex !== null ? 36 : 24));
+    const fullH = p.isHotel ? 28 : 26;
+    const compactSize = p.stopIndex !== null ? 26 : 16;
+
+    let drawX = p.x;
+    let drawY = p.y;
+    let compact = preferCompact;
+    let labelHeight = preferCompact ? compactSize : fullH;
+    let chosenBox: LabelBox | null = null;
+    let placed = false;
+
+    if (!preferCompact) {
+      for (const [ox, oy] of FULL_STAGGER_OFFSETS) {
+        const cx = p.x + ox;
+        const cy = p.y + oy;
+        const box = makeBox(cx, cy, fullW, fullH);
+        if (!overlaps(box)) {
+          drawX = cx;
+          drawY = cy;
+          chosenBox = box;
+          placed = true;
+          break;
+        }
+      }
+    }
+
+    if (!placed && !p.isHotel) {
+      compact = true;
+      labelHeight = compactSize;
+      for (const [ox, oy] of COMPACT_STAGGER_OFFSETS) {
+        const cx = p.x + ox;
+        const cy = p.y + oy;
+        const box = makeBox(cx, cy, compactSize, compactSize);
+        if (!overlaps(box)) {
+          drawX = cx;
+          drawY = cy;
+          chosenBox = box;
+          placed = true;
+          break;
+        }
+      }
+    }
+
+    if (!placed) {
+      if (p.isHotel || p.isSelected || p.stopIndex !== null) {
+        drawX = p.x;
+        drawY = p.isHotel ? p.y : p.y - 30;
+        const w = p.isHotel ? fullW : compact ? compactSize : fullW;
+        labelHeight = p.isHotel ? fullH : compact ? compactSize : fullH;
+        chosenBox = makeBox(drawX, drawY, w, labelHeight);
+        placedBoxes.push(chosenBox);
+      } else {
+        // Crowded out-of-route unselected pin: temporarily hide instead of overlapping
+        results.push({
+          pin: p,
+          drawX: p.x,
+          drawY: p.y,
+          compact: true,
+          hidden: true,
+          needsLeader: false,
+          labelHeight: compactSize,
+          box: null,
+        });
+        continue;
+      }
+    } else if (chosenBox) {
+      placedBoxes.push(chosenBox);
+    }
+
+    const needsLeader = Math.hypot(drawX - p.x, drawY - p.y) > 6;
+    results.push({
+      pin: p,
+      drawX,
+      drawY,
+      compact,
+      hidden: false,
+      needsLeader,
+      labelHeight,
+      box: chosenBox,
+    });
+  }
+
+  return results;
 }

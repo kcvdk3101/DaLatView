@@ -5,7 +5,9 @@ import {
   DALAT_LANDMARKS,
   DALAT_ROADS,
   MAX_ELEV_M,
+  MAX_WORLD_Y,
   MIN_ELEV_M,
+  MIN_WORLD_Y,
   TERRAIN_HALF_SIZE,
   latLngToWorld,
   sampleElevationMeters,
@@ -56,16 +58,80 @@ function getHypsometricColor(elevM: number, slope: number, x: number, z: number)
     col.lerp(new THREE.Color('#9e9d89'), cityBlend);
   }
 
-  // Crisp subtle topographic contour shading every 50m (stronger every 150m)
-  const mod50 = Math.abs(((elevM % 50) + 50) % 50);
-  const mod150 = Math.abs(((elevM % 150) + 150) % 150);
-  if (mod150 < 4.5 || mod150 > 145.5) {
-    col.multiplyScalar(0.84);
-  } else if (mod50 < 3.0 || mod50 > 47.0) {
-    col.multiplyScalar(0.93);
-  }
-
   return col;
+}
+
+export function applyTerrainContourShader(mat: THREE.MeshStandardMaterial): void {
+  mat.customProgramCacheKey = () => 'dalat-terrain-contour-hillshade-v1';
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uMinElevM = { value: MIN_ELEV_M };
+    shader.uniforms.uMaxElevM = { value: MAX_ELEV_M };
+    shader.uniforms.uMinWorldY = { value: MIN_WORLD_Y };
+    shader.uniforms.uMaxWorldY = { value: MAX_WORLD_Y };
+    shader.uniforms.uMinorIntervalM = { value: 50.0 };
+    shader.uniforms.uMajorIntervalM = { value: 150.0 };
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+uniform float uMinElevM;
+uniform float uMaxElevM;
+uniform float uMinWorldY;
+uniform float uMaxWorldY;
+varying float vTerrainElevM;
+varying vec3 vTerrainLocalNormal;
+varying vec3 vTerrainLocalPos;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+vTerrainElevM = uMinElevM + ((position.y - uMinWorldY) / (uMaxWorldY - uMinWorldY)) * (uMaxElevM - uMinElevM);
+vTerrainLocalNormal = normalize(objectNormal);
+vTerrainLocalPos = position;`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+uniform float uMinorIntervalM;
+uniform float uMajorIntervalM;
+varying float vTerrainElevM;
+varying vec3 vTerrainLocalNormal;
+varying vec3 vTerrainLocalPos;
+
+float terrainContourMask(float elev, float interval, float widthPx) {
+  float scaled = elev / interval;
+  float dist = abs(fract(scaled - 0.5) - 0.5);
+  float fw = max(fwidth(scaled), 1e-5);
+  float linePx = dist / fw;
+  float antiMoire = 1.0 - smoothstep(0.28, 0.52, fw);
+  return (1.0 - smoothstep(widthPx * 0.5 - 0.5, widthPx * 0.5 + 0.5, linePx)) * antiMoire;
+}`
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+vec3 tNorm = normalize(vTerrainLocalNormal);
+float tSlope = length(tNorm.xz);
+float tSlopeMask = smoothstep(0.03, 0.38, tSlope);
+
+// Cartographic hillshade & subtle highland micro-relief for stronger 3D slope volume
+float hillNdl = dot(tNorm, normalize(vec3(0.55, 0.62, 0.56)));
+float hillFactor = clamp(1.0 + (hillNdl - 0.56) * 0.46 * tSlopeMask, 0.76, 1.20);
+float micro = sin(vTerrainLocalPos.x * 0.65 + cos(vTerrainLocalPos.z * 0.58) * 1.4)
+            * cos(vTerrainLocalPos.z * 0.72 - sin(vTerrainLocalPos.x * 0.51) * 1.2);
+diffuseColor.rgb *= hillFactor * (1.0 + micro * 0.035 * tSlopeMask);
+
+// Pixel-sharp two-tier topographic contours (50m minor, 150m major index)
+float contourSlopeGate = smoothstep(0.008, 0.035, tSlope);
+float minorContour = terrainContourMask(vTerrainElevM, uMinorIntervalM, 1.05) * contourSlopeGate;
+float majorContour = terrainContourMask(vTerrainElevM, uMajorIntervalM, 1.75) * contourSlopeGate;
+diffuseColor.rgb *= mix(1.0, 0.72, minorContour);
+diffuseColor.rgb *= mix(1.0, 0.44, majorContour);`
+      );
+  };
 }
 
 function createCardinalLabelTexture(letter: string, vietName: string): THREE.CanvasTexture {
@@ -510,6 +576,7 @@ export function buildDalatTerrain(): TerrainBuildResult {
     metalness: 0.04,
     flatShading: false,
   });
+  applyTerrainContourShader(terrainMat);
 
   const terrainMesh = new THREE.Mesh(geom, terrainMat);
   terrainMesh.name = 'TerrainSurface';
@@ -524,6 +591,7 @@ export function buildDalatTerrain(): TerrainBuildResult {
     metalness: 0.1,
     side: THREE.DoubleSide,
   });
+  const skirtGeoms: THREE.BufferGeometry[] = [];
 
   const addSkirtSide = (getEdgeXZ: (t: number) => [number, number]) => {
     const verts: number[] = [];
@@ -547,6 +615,7 @@ export function buildDalatTerrain(): TerrainBuildResult {
     sg.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     sg.setIndex(indices);
     sg.computeVertexNormals();
+    skirtGeoms.push(sg);
     const sm = new THREE.Mesh(sg, skirtMat);
     sm.castShadow = true;
     sm.receiveShadow = true;
@@ -602,11 +671,14 @@ export function buildDalatTerrain(): TerrainBuildResult {
     { letter: 'T', name: 'TÂY · DINH III & YẾT KIÊU', pos: [-(BOARD_HALF_SIZE + 0.15), -BOARD_THICKNESS * 0.48, 0], rotY: -Math.PI / 2 },
   ];
   const extraTextures: THREE.Texture[] = [woodTex];
+  const extraDisposables: Array<{ dispose: () => void }> = [];
   for (const cfg of cardinalConfigs) {
     const tex = createCardinalLabelTexture(cfg.letter, cfg.name);
     extraTextures.push(tex);
     const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true });
-    const plate = new THREE.Mesh(new THREE.PlaneGeometry(54, 6.2), mat);
+    const plateGeom = new THREE.PlaneGeometry(54, 6.2);
+    extraDisposables.push(plateGeom, mat);
+    const plate = new THREE.Mesh(plateGeom, mat);
     plate.position.set(...cfg.pos);
     plate.rotation.y = cfg.rotY;
     terrainGroup.add(plate);
@@ -645,6 +717,7 @@ export function buildDalatTerrain(): TerrainBuildResult {
   const dispose = () => {
     geom.dispose();
     terrainMat.dispose();
+    skirtGeoms.forEach((sg) => sg.dispose());
     skirtMat.dispose();
     baseGeom.dispose();
     sideMat.dispose();
@@ -654,6 +727,7 @@ export function buildDalatTerrain(): TerrainBuildResult {
     bpGeom.dispose();
     bpMat.dispose();
     bpTex.dispose();
+    extraDisposables.forEach((d) => d.dispose());
     extraTextures.forEach((t) => t.dispose());
   };
 

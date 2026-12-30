@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   DALAT_LANDMARKS,
+  DALAT_ROADS,
   TERRAIN_HALF_SIZE,
   getLakeDistanceDeg,
   latLngToWorld,
@@ -49,6 +50,52 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
     return false;
   };
 
+  // Precompute world-space road segments once so houses & trees keep road corridors clear
+  interface RoadSeg {
+    ax: number;
+    az: number;
+    bx: number;
+    bz: number;
+    minDistSq: number;
+  }
+  const roadSegs: RoadSeg[] = [];
+  for (const road of DALAT_ROADS) {
+    const rawPts = road.points.map(([lat, lng]) => {
+      const w = latLngToWorld(lat, lng);
+      return new THREE.Vector3(w.x, 0, w.z);
+    });
+    if (rawPts.length < 2) continue;
+    const curve = new THREE.CatmullRomCurve3(rawPts, false, 'centripetal', 0.5);
+    const sampled = curve.getPoints(24);
+    const clearance = road.kind === 'highway' ? 3.4 : road.kind === 'urban' ? 2.5 : 1.8;
+    const minDistSq = clearance * clearance;
+    for (let i = 0; i < sampled.length - 1; i++) {
+      roadSegs.push({
+        ax: sampled[i].x,
+        az: sampled[i].z,
+        bx: sampled[i + 1].x,
+        bz: sampled[i + 1].z,
+        minDistSq,
+      });
+    }
+  }
+  const isNearRoad = (x: number, z: number, scale = 1): boolean => {
+    const scaleSq = scale * scale;
+    for (let i = 0; i < roadSegs.length; i++) {
+      const s = roadSegs[i];
+      const abx = s.bx - s.ax;
+      const abz = s.bz - s.az;
+      const lenSq = abx * abx + abz * abz;
+      let t = lenSq > 1e-6 ? ((x - s.ax) * abx + (z - s.az) * abz) / lenSq : 0;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const dx = x - (s.ax + t * abx);
+      const dz = z - (s.az + t * abz);
+      if (dx * dx + dz * dz < s.minDistSq * scaleSq) return true;
+    }
+    return false;
+  };
+
   // Đồi Cù golf park zone (keep open grassy emerald meadow, no dense houses!)
   const doiCuCenter = latLngToWorld(11.9498, 108.4442);
   const isInsideDoiCu = (x: number, z: number) =>
@@ -74,12 +121,14 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
   });
   const roofMat = new THREE.MeshStandardMaterial({
     color: '#ffffff',
-    roughness: 0.72,
-    metalness: 0.08,
+    roughness: 0.86,
+    metalness: 0.04,
   });
 
   const wallInst = new THREE.InstancedMesh(wallGeo, wallMat, HOUSE_COUNT);
+  wallInst.name = 'CityHouseWalls';
   const roofInst = new THREE.InstancedMesh(roofGeo, roofMat, HOUSE_COUNT);
+  roofInst.name = 'CityHouseRoofs';
   wallInst.castShadow = true;
   wallInst.receiveShadow = true;
   roofInst.castShadow = true;
@@ -101,12 +150,13 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
     { lat: 11.9428, lng: 108.4255, spreadLat: 0.0055, spreadLng: 0.0065, weight: 0.06 },
   ];
 
-  const wallPalette = ['#f8f1e5', '#f3e5cc', '#e8edf2', '#f7d6d0', '#fde6b9', '#d8e6de', '#e5d4c5'];
-  const roofPalette = ['#b45309', '#9a3412', '#c2410c', '#475569', '#3f6212', '#7f1d1d', '#854d0e'];
+  // Calm desaturated architectural tones so roads, motorbike route & landmarks stay dominant
+  const wallPalette = ['#e7e1d6', '#e2d8c8', '#dbe1e6', '#e3d5d2', '#e8dec9', '#d2ddd7', '#dad0c7'];
+  const roofPalette = ['#8c6a58', '#7d5b50', '#927060', '#525e6d', '#556352', '#725452', '#7b6a58'];
   const cTmp = new THREE.Color();
 
   let hPlaced = 0;
-  for (let i = 0; i < HOUSE_COUNT * 7 && hPlaced < HOUSE_COUNT; i++) {
+  for (let i = 0; i < HOUSE_COUNT * 12 && hPlaced < HOUSE_COUNT; i++) {
     // Weighted district pick
     let r = rand();
     let distCfg = districtCenters[0];
@@ -125,6 +175,7 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
     if (getLakeDistanceDeg(lat, lng).signedDist < 0.0022) continue;
     if (isInsideDoiCu(w.x, w.z)) continue;
     if (nearAnyLandmark(w.x, w.z, 3.8)) continue;
+    if (isNearRoad(w.x, w.z)) continue;
 
     const y = sampleWorldHeight(w.x, w.z);
     const sx = 0.65 + rand() * 0.9;
@@ -153,7 +204,7 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
   if (wallInst.instanceColor) wallInst.instanceColor.needsUpdate = true;
   if (roofInst.instanceColor) roofInst.instanceColor.needsUpdate = true;
   group.add(wallInst, roofInst);
-  disposables.push(wallGeo, roofGeo, wallMat, roofMat);
+  disposables.push(wallGeo, roofGeo, wallMat, roofMat, wallInst, roofInst);
 
   // Subtle golden city streetlights / glowing downtown window dots at night
   const LIGHT_COUNT = 220;
@@ -222,6 +273,7 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
     if (Math.abs(w.x) > TERRAIN_HALF_SIZE - 3 || Math.abs(w.z) > TERRAIN_HALF_SIZE - 3) continue;
     if (getLakeDistanceDeg(lat, lng).signedDist < 0.002) continue;
     if (nearAnyLandmark(w.x, w.z, 3.2)) continue;
+    if (isNearRoad(w.x, w.z, 0.72)) continue;
     // Never crowd dense downtown core
     if (lat > 11.938 && lat < 11.951 && lng > 108.430 && lng < 108.458 && rand() > 0.1) continue;
 
@@ -249,7 +301,17 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
   if (lowerInst.instanceColor) lowerInst.instanceColor.needsUpdate = true;
   if (upperInst.instanceColor) upperInst.instanceColor.needsUpdate = true;
   group.add(trunkInst, lowerInst, upperInst);
-  disposables.push(pineTrunkGeom, pineLowerGeom, pineUpperGeom, trunkMat, pineDarkMat, pineLightMat);
+  disposables.push(
+    pineTrunkGeom,
+    pineLowerGeom,
+    pineUpperGeom,
+    trunkMat,
+    pineDarkMat,
+    pineLightMat,
+    trunkInst,
+    lowerInst,
+    upperInst
+  );
 
   // =========================================================================
   // 3. Mai Anh Đào (Cherry Blossom Trees) lining Hồ Xuân Hương & Trần Hưng Đạo
@@ -279,6 +341,7 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
     const { lat, lng } = worldToLatLng(x, z);
     if (getLakeDistanceDeg(lat, lng).signedDist < 0.0014) continue;
     if (nearAnyLandmark(x, z, 2.8)) continue;
+    if (isNearRoad(x, z, 0.72)) continue;
     const y = sampleWorldHeight(x, z);
     const s = 0.7 + rand() * 0.48;
     dummy.position.set(x, y - 0.08, z);
@@ -291,7 +354,7 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
   blossomInst.count = bPlaced;
   blossomInst.instanceMatrix.needsUpdate = true;
   group.add(blossomInst);
-  disposables.push(blossomGeom, blossomMat);
+  disposables.push(blossomGeom, blossomMat, blossomInst);
 
   // =========================================================================
   // 4. Peripheral Flower Greenhouses (Vạn Thành & Sào Nam / Túi Mơ To)
@@ -331,7 +394,7 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
   ghInst.count = ghPlaced;
   ghInst.instanceMatrix.needsUpdate = true;
   group.add(ghInst);
-  disposables.push(ghGeom, ghMat);
+  disposables.push(ghGeom, ghMat, ghInst);
 
   // =========================================================================
   // 5. Đồi Cù Green Golf Park Lawn + Cầu Ông Đạo Bridge
@@ -358,6 +421,12 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
   for (const lm of DALAT_LANDMARKS) {
     const mini = buildLandmarkMiniature(lm, disposables);
     if (mini) {
+      mini.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.castShadow = true;
+          obj.receiveShadow = true;
+        }
+      });
       const w = latLngToWorld(lm.lat, lm.lng);
       const y = sampleWorldHeight(w.x, w.z);
       mini.position.set(w.x, y - 0.1, w.z);

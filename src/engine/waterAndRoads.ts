@@ -22,6 +22,55 @@ const WATER_PALETTES: Record<TimeOfDay, { shallow: string; deep: string; glint: 
   night: { shallow: '#1c4466', deep: '#091a30', glint: '#7ec8ff' },
 };
 
+function createRoadTexture(kind: 'highway' | 'urban' | 'alley'): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  if (kind === 'highway') {
+    // Obsidian outer casing borders
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, size, size);
+    // Subtle curb inner edge
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(18, 0, size - 36, size);
+    // Slate asphalt carriageway
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(22, 0, size - 44, size);
+    // Crisp dashed centerline (~50% duty cycle)
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(size / 2 - 3, 16, 6, 64);
+  } else if (kind === 'urban') {
+    // Dark casing borders
+    ctx.fillStyle = '#111827';
+    ctx.fillRect(0, 0, size, size);
+    // Slate asphalt
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(16, 0, size - 32, size);
+    // Subtle muted center seam
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(size / 2 - 1, 0, 2, size);
+  } else {
+    // Alley casing & muted asphalt
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#4b5563';
+    ctx.fillRect(14, 0, size - 28, size);
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export function buildWaterAndRoads(): WaterAndRoadsResult {
   const group = new THREE.Group();
   group.name = 'WaterAndRoads';
@@ -90,20 +139,41 @@ export function buildWaterAndRoads(): WaterAndRoadsResult {
   }
 
   // Terrain-draped road network & Da Lat - Trai Mat cog railway
+  const highwayTex = createRoadTexture('highway');
+  const urbanTex = createRoadTexture('urban');
+  const alleyTex = createRoadTexture('alley');
+  if (highwayTex) disposables.push(highwayTex);
+  if (urbanTex) disposables.push(urbanTex);
+  if (alleyTex) disposables.push(alleyTex);
+
   const highwayMat = new THREE.MeshStandardMaterial({
-    color: '#3f444c',
-    roughness: 0.9,
-    metalness: 0.06,
+    color: highwayTex ? '#ffffff' : '#334155',
+    map: highwayTex,
+    emissive: '#1e293b',
+    emissiveIntensity: 0,
+    roughness: 0.86,
+    metalness: 0.05,
+    polygonOffset: true,
+    polygonOffsetFactor: -2.5,
+    polygonOffsetUnits: -2.5,
   });
   const urbanMat = new THREE.MeshStandardMaterial({
-    color: '#52575e',
+    color: urbanTex ? '#ffffff' : '#475569',
+    map: urbanTex,
     roughness: 0.88,
     metalness: 0.05,
+    polygonOffset: true,
+    polygonOffsetFactor: -1.8,
+    polygonOffsetUnits: -1.8,
   });
   const passMat = new THREE.MeshStandardMaterial({
-    color: '#484d55',
-    roughness: 0.92,
-    metalness: 0.05,
+    color: alleyTex ? '#ffffff' : '#4b5563',
+    map: alleyTex,
+    roughness: 0.9,
+    metalness: 0.04,
+    polygonOffset: true,
+    polygonOffsetFactor: -1.5,
+    polygonOffsetUnits: -1.5,
   });
   const railMat = new THREE.MeshStandardMaterial({
     color: '#d97706',
@@ -111,17 +181,28 @@ export function buildWaterAndRoads(): WaterAndRoadsResult {
     emissiveIntensity: 0.35,
     roughness: 0.5,
     metalness: 0.5,
+    polygonOffset: true,
+    polygonOffsetFactor: -2.2,
+    polygonOffsetUnits: -2.2,
   });
   disposables.push(highwayMat, urbanMat, passMat, railMat);
 
   for (const road of DALAT_ROADS) {
+    const drapeClearance =
+      road.kind === 'highway'
+        ? 0.24
+        : road.kind === 'railway'
+          ? 0.26
+          : road.kind === 'alley'
+            ? 0.18
+            : 0.2;
     const rawPts = road.points.map(([lat, lng]) => {
       const w = latLngToWorld(lat, lng);
-      return new THREE.Vector3(w.x, sampleDrapeWorldY(w.x, w.z, road.kind === 'railway' ? 0.25 : 0.19), w.z);
+      return new THREE.Vector3(w.x, sampleDrapeWorldY(w.x, w.z, drapeClearance), w.z);
     });
     const curve = new THREE.CatmullRomCurve3(rawPts, false, 'centripetal', 0.5);
     const densePts = curve.getPoints(48).map((p) => {
-      return new THREE.Vector3(p.x, sampleDrapeWorldY(p.x, p.z, road.kind === 'railway' ? 0.24 : 0.16), p.z);
+      return new THREE.Vector3(p.x, sampleDrapeWorldY(p.x, p.z, drapeClearance), p.z);
     });
     const drapedCurve = new THREE.CatmullRomCurve3(densePts, false, 'centripetal', 0.5);
     const radius =
@@ -140,7 +221,7 @@ export function buildWaterAndRoads(): WaterAndRoadsResult {
           : road.kind === 'alley'
             ? passMat
             : urbanMat;
-    const ribbonGeom = buildTerrainRibbon(drapedCurve, 72, radius * 2.15);
+    const ribbonGeom = buildTerrainRibbon(drapedCurve, 72, radius * 2.15, drapeClearance);
     const ribbonMesh = new THREE.Mesh(ribbonGeom, mat);
     ribbonMesh.name = `Road_${road.id}`;
     ribbonMesh.receiveShadow = true;
@@ -157,6 +238,7 @@ export function buildWaterAndRoads(): WaterAndRoadsResult {
     uniforms.uShallowColor.value.set(p.shallow);
     uniforms.uDeepColor.value.set(p.deep);
     uniforms.uGlintColor.value.set(p.glint);
+    highwayMat.emissiveIntensity = mode === 'night' ? 0.16 : 0;
     railMat.emissiveIntensity = mode === 'night' ? 0.85 : 0.32;
   };
 
@@ -170,7 +252,8 @@ export function buildWaterAndRoads(): WaterAndRoadsResult {
 function buildTerrainRibbon(
   curve: THREE.CatmullRomCurve3,
   segments: number,
-  width: number
+  width: number,
+  drapeClearance: number
 ): THREE.BufferGeometry {
   const halfW = width / 2;
   const positions: number[] = [];
@@ -178,6 +261,7 @@ function buildTerrainRibbon(
   const indices: number[] = [];
   const up = new THREE.Vector3(0, 1, 0);
   const side = new THREE.Vector3();
+  const vRepeat = Math.max(4, Math.round(curve.getLength() / 5.5));
 
   for (let i = 0; i <= segments; i++) {
     const t = i / segments;
@@ -191,12 +275,13 @@ function buildTerrainRibbon(
     const rx = pt.x + side.x * halfW;
     const rz = pt.z + side.z * halfW;
 
-    const ly = sampleDrapeWorldY(lx, lz, 0.16);
-    const ry = sampleDrapeWorldY(rx, rz, 0.16);
-    const y = Math.max(ly, ry, pt.y);
+    const ly = sampleDrapeWorldY(lx, lz, drapeClearance);
+    const ry = sampleDrapeWorldY(rx, rz, drapeClearance);
+    const cy = sampleDrapeWorldY(pt.x, pt.z, drapeClearance);
+    const y = Math.max(ly, ry, cy, pt.y);
 
     positions.push(lx, y, lz, rx, y, rz);
-    uvs.push(0, t * 8, 1, t * 8);
+    uvs.push(0, t * vRepeat, 1, t * vRepeat);
 
     if (i < segments) {
       const a = i * 2;

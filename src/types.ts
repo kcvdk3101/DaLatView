@@ -164,10 +164,13 @@ export interface ProjectedLegLabel {
   visible: boolean;
 }
 
+export type CameraInteractionMode = 'pan' | 'rotate';
+
 export interface CameraTelemetry {
   azimuthDeg: number;
   pitchDeg: number;
   is2D: boolean;
   isFlipped180: boolean;
   isAutoRotate: boolean;
+  interactionMode: CameraInteractionMode;
 }

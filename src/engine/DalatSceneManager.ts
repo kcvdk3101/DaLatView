@@ -1,7 +1,12 @@
 import * as THREE from 'three';
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { latLngToWorld, sampleWorldHeight } from '../data/dalatGeodata';
+import { MapControls } from 'three/examples/jsm/controls/MapControls.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { BOARD_HALF_SIZE, latLngToWorld, sampleWorldHeight } from '../data/dalatGeodata';
 import {
+  CameraInteractionMode,
   CameraTelemetry,
   Landmark,
   ProjectedLegLabel,
@@ -28,11 +33,50 @@ interface SkyTheme {
   fillIntensity: number;
 }
 
-const SKY_THEMES: Record<TimeOfDay, SkyTheme> = {
+export const CAS_SHADER = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uResolution: { value: new THREE.Vector2(1, 1) },
+    uSharpness: { value: 0.32 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform vec2 uResolution;
+    uniform float uSharpness;
+    varying vec2 vUv;
+
+    void main() {
+      vec2 texel = 1.0 / max(uResolution, vec2(1.0));
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      vec3 a = texture2D(tDiffuse, vUv + vec2(0.0, -texel.y)).rgb;
+      vec3 b = texture2D(tDiffuse, vUv + vec2(-texel.x, 0.0)).rgb;
+      vec3 d = texture2D(tDiffuse, vUv + vec2(texel.x, 0.0)).rgb;
+      vec3 e = texture2D(tDiffuse, vUv + vec2(0.0, texel.y)).rgb;
+
+      vec3 minRGB = min(min(a, b), min(d, min(e, c)));
+      vec3 maxRGB = max(max(a, b), max(d, max(e, c)));
+      vec3 amp = sqrt(clamp(min(minRGB, 1.0 - maxRGB) / max(maxRGB, vec3(1e-4)), 0.0, 1.0));
+      float peak = -1.0 / mix(8.0, 5.0, clamp(uSharpness, 0.0, 1.0));
+      vec3 w = amp * peak;
+
+      vec3 sharpened = (c + (a + b + d + e) * w) / (1.0 + 4.0 * w);
+      gl_FragColor = vec4(clamp(sharpened, 0.0, 1.0), 1.0);
+    }
+  `,
+};
+
+export const SKY_THEMES: Record<TimeOfDay, SkyTheme> = {
   dawn: {
     bg: '#1c2b43',
     fog: '#5e6b85',
-    fogDensity: 0.0022,
+    fogDensity: 0.0015,
     hemiSky: '#ffcba4',
     hemiGround: '#1e322e',
     hemiIntensity: 0.9,
@@ -45,12 +89,12 @@ const SKY_THEMES: Record<TimeOfDay, SkyTheme> = {
   day: {
     bg: '#1c3b57',
     fog: '#355875',
-    fogDensity: 0.0011,
+    fogDensity: 0.00055,
     hemiSky: '#e8f6ff',
     hemiGround: '#355942',
     hemiIntensity: 1.25,
     sunColor: '#fff7e6',
-    sunIntensity: 2.18,
+    sunIntensity: 2.12,
     sunPos: [95, 138, 92],
     fillColor: '#8ad0ff',
     fillIntensity: 0.72,
@@ -58,7 +102,7 @@ const SKY_THEMES: Record<TimeOfDay, SkyTheme> = {
   sunset: {
     bg: '#1b1429',
     fog: '#4a2b3d',
-    fogDensity: 0.002,
+    fogDensity: 0.0014,
     hemiSky: '#ff9d76',
     hemiGround: '#261e2e',
     hemiIntensity: 0.85,
@@ -71,7 +115,7 @@ const SKY_THEMES: Record<TimeOfDay, SkyTheme> = {
   night: {
     bg: '#070e1b',
     fog: '#0c1a30',
-    fogDensity: 0.0021,
+    fogDensity: 0.0014,
     hemiSky: '#3b649c',
     hemiGround: '#0e1726',
     hemiIntensity: 0.58,
@@ -86,6 +130,7 @@ const SKY_THEMES: Record<TimeOfDay, SkyTheme> = {
 export interface SceneCallbacks {
   onPinClick: (landmarkId: string) => void;
   onPinHover?: (landmarkId: string | null) => void;
+  onCanvasInteract?: () => void;
   onLabelsUpdate: (pins: ProjectedPinLabel[], legs: ProjectedLegLabel[]) => void;
   onTelemetryUpdate: (telemetry: CameraTelemetry) => void;
   onTourProgress?: (progress: number, stopIndex: number | null, finished: boolean) => void;
@@ -106,7 +151,13 @@ export class DalatSceneManager {
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private renderer: THREE.WebGLRenderer;
-  private controls: OrbitControls;
+  private controls: MapControls;
+  private interactionMode: CameraInteractionMode = 'pan';
+  private composer: EffectComposer | null = null;
+  private renderPass: RenderPass | null = null;
+  private outputPass: OutputPass | null = null;
+  private casPass: ShaderPass | null = null;
+  private highSharpnessEnabled = false;
 
   private boardGroup: THREE.Group;
   private hemiLight: THREE.HemisphereLight;
@@ -122,6 +173,30 @@ export class DalatSceneManager {
   private raycaster = new THREE.Raycaster();
   private pointerDownPos = { x: 0, y: 0 };
   private pointerNDC = new THREE.Vector2();
+  private isPointerDown = false;
+  private didNotifyInteractThisDrag = false;
+  private activeTouchIds = new Set<number>();
+  private lastTouchTapTime = 0;
+  private lastTouchTapPos = { x: 0, y: 0 };
+  private doubleTapZoomActive = false;
+  private didDoubleTapZoom = false;
+  private lastTouchY = 0;
+  private heldPanKeys = new Set<string>();
+  private tmpPanOffset = new THREE.Vector3();
+  private tmpPanForward = new THREE.Vector3();
+  private tmpPanRight = new THREE.Vector3();
+  private tmpClampDelta = new THREE.Vector3();
+  private static readonly WORLD_UP = new THREE.Vector3(0, 1, 0);
+  private static readonly PAN_KEY_CODES = new Set([
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+    'KeyW',
+    'KeyA',
+    'KeyS',
+    'KeyD',
+  ]);
 
   private rafId = 0;
   private clock = new THREE.Clock();
@@ -159,33 +234,41 @@ export class DalatSceneManager {
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
     const aspect = width / Math.max(1, height);
+    const isMobile =
+      width < 1024 ||
+      Boolean(window.matchMedia?.('(pointer: coarse)').matches) ||
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+
     this.camera = new THREE.PerspectiveCamera(aspect < 0.85 ? 48 : 42, aspect, 0.5, 1600);
     const frame = this.getDefault3DFraming();
     this.camera.position.copy(frame.pos);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setSize(width, height);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(pixelRatio);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.04;
     this.renderer.domElement.style.touchAction = 'none';
     container.appendChild(this.renderer.domElement);
 
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls = new MapControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.065;
+    this.controls.dampingFactor = 0.07;
+    this.controls.screenSpacePanning = false;
+    this.controls.zoomToCursor = true;
+    this.controls.panSpeed = 1.05;
+    this.controls.rotateSpeed = 0.72;
+    this.controls.zoomSpeed = 1.15;
     this.controls.minDistance = 18;
     this.controls.maxDistance = 680;
-    this.controls.maxPolarAngle = Math.PI * 0.49;
+    this.controls.maxPolarAngle = Math.PI * 0.48;
     this.controls.minPolarAngle = 0.04;
     this.controls.autoRotateSpeed = 0.55;
-    this.controls.touches = {
-      ONE: THREE.TOUCH.ROTATE,
-      TWO: THREE.TOUCH.DOLLY_PAN,
-    };
     this.controls.target.copy(frame.target);
+    this.applyControlBindings();
 
     // Lighting rig
     this.hemiLight = new THREE.HemisphereLight(dayTheme.hemiSky, dayTheme.hemiGround, dayTheme.hemiIntensity);
@@ -194,22 +277,25 @@ export class DalatSceneManager {
     this.sunLight = new THREE.DirectionalLight(dayTheme.sunColor, dayTheme.sunIntensity);
     this.sunLight.position.set(...dayTheme.sunPos);
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
-    this.sunLight.shadow.camera.near = 20;
-    this.sunLight.shadow.camera.far = 420;
-    const d = 115;
+    const shadowMapSize = isMobile ? 1024 : 2048;
+    this.sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
+    this.sunLight.shadow.camera.near = 40;
+    this.sunLight.shadow.camera.far = 350;
+    const d = 120;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.bias = -0.00018;
+    this.sunLight.shadow.normalBias = 0.06;
+    this.sunLight.shadow.radius = 1.6;
     this.scene.add(this.sunLight);
 
     this.fillLight = new THREE.DirectionalLight(dayTheme.fillColor, dayTheme.fillIntensity);
     this.fillLight.position.set(-100, 68, -90);
     this.scene.add(this.fillLight);
 
-    // Soft floating highland mist particles
+    // Soft floating highland mist particles around outer perimeter only
     this.mistPoints = this.createMistParticles();
     this.scene.add(this.mistPoints);
 
@@ -231,25 +317,81 @@ export class DalatSceneManager {
       this.markersAndRoute.routeGroup
     );
 
+    // Desktop defaults to WebGL2 MSAA EffectComposer + OutputPass + subtle FidelityFX CAS
+    this.highSharpnessEnabled = !isMobile && this.renderer.capabilities.isWebGL2;
+    if (this.highSharpnessEnabled) {
+      this.initPostProcessing(width, height, pixelRatio);
+    }
+
     this.attachEvents();
     this.animate();
+  }
+
+  private initPostProcessing(width: number, height: number, pixelRatio: number): void {
+    if (this.composer || !this.renderer.capabilities.isWebGL2) return;
+    const samples = Math.min(4, this.renderer.capabilities.maxSamples || 4);
+    const renderTarget = new THREE.WebGLRenderTarget(width, height, {
+      type: THREE.HalfFloatType,
+      samples,
+    });
+    const composer = new EffectComposer(this.renderer, renderTarget);
+    composer.setPixelRatio(pixelRatio);
+    composer.setSize(width, height);
+
+    const renderPass = new RenderPass(this.scene, this.camera);
+    const outputPass = new OutputPass();
+    const casPass = new ShaderPass(CAS_SHADER);
+    casPass.uniforms.uResolution.value.set(
+      Math.max(1, Math.floor(width * pixelRatio)),
+      Math.max(1, Math.floor(height * pixelRatio))
+    );
+    casPass.uniforms.uSharpness.value = 0.32;
+
+    composer.addPass(renderPass);
+    composer.addPass(outputPass);
+    composer.addPass(casPass);
+
+    this.composer = composer;
+    this.renderPass = renderPass;
+    this.outputPass = outputPass;
+    this.casPass = casPass;
+  }
+
+  public isHighSharpnessEnabled(): boolean {
+    return this.highSharpnessEnabled;
+  }
+
+  public setHighSharpness(enabled: boolean): void {
+    if (enabled && this.renderer.capabilities.isWebGL2) {
+      if (!this.composer) {
+        const width = this.container.clientWidth || window.innerWidth;
+        const height = this.container.clientHeight || window.innerHeight;
+        const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+        this.initPostProcessing(width, height, pixelRatio);
+      }
+      this.highSharpnessEnabled = true;
+    } else {
+      this.highSharpnessEnabled = false;
+    }
   }
 
   private createMistParticles(): THREE.Points {
     const count = 240;
     const positions = new Float32Array(count * 3);
     for (let i = 0; i < count; i++) {
-      positions[i * 3] = (Math.random() * 2 - 1) * 110;
-      positions[i * 3 + 1] = 8 + Math.random() * 19;
-      positions[i * 3 + 2] = (Math.random() * 2 - 1) * 110;
+      const radius = 104 + Math.random() * 50;
+      const angle = Math.random() * Math.PI * 2;
+      positions[i * 3] = Math.cos(angle) * radius;
+      positions[i * 3 + 1] = 4 + Math.random() * 14;
+      positions[i * 3 + 2] = Math.sin(angle) * radius;
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     const mat = new THREE.PointsMaterial({
       color: '#e0f2fe',
-      size: 4.5,
+      size: 3.6,
       transparent: true,
-      opacity: 0.14,
+      opacity: 0.06,
       depthWrite: false,
     });
     const pts = new THREE.Points(geo, mat);
@@ -257,12 +399,89 @@ export class DalatSceneManager {
     return pts;
   }
 
+  private applyControlBindings(): void {
+    if (this.is2D) {
+      this.controls.enableRotate = false;
+      this.controls.mouseButtons = {
+        LEFT: THREE.MOUSE.PAN,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      };
+      this.controls.touches = {
+        ONE: THREE.TOUCH.PAN,
+        TWO: THREE.TOUCH.DOLLY_PAN,
+      };
+    } else if (this.interactionMode === 'pan') {
+      this.controls.enableRotate = true;
+      this.controls.mouseButtons = {
+        LEFT: THREE.MOUSE.PAN,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+      this.controls.touches = {
+        ONE: THREE.TOUCH.PAN,
+        TWO: THREE.TOUCH.DOLLY_ROTATE,
+      };
+    } else {
+      this.controls.enableRotate = true;
+      this.controls.mouseButtons = {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      };
+      this.controls.touches = {
+        ONE: THREE.TOUCH.ROTATE,
+        TWO: THREE.TOUCH.DOLLY_PAN,
+      };
+    }
+  }
+
+  public setInteractionMode(mode: CameraInteractionMode): CameraInteractionMode {
+    this.interactionMode = mode;
+    if (mode === 'rotate' && this.is2D) {
+      this.is2D = false;
+      const scale = this.getAspectScale();
+      const offset = this.camera.position.clone().sub(this.controls.target);
+      const spherical = new THREE.Spherical().setFromVector3(offset);
+      spherical.phi = 0.68;
+      spherical.radius = Math.min(this.controls.maxDistance, Math.max(85, Math.min(spherical.radius, 250 * scale)));
+      offset.setFromSpherical(spherical);
+      this.animateCameraTo(this.controls.target.clone().add(offset), this.controls.target.clone(), 520);
+    }
+    this.applyControlBindings();
+    this.lastTelemetryTime = 0;
+    this.emitTelemetry(performance.now());
+    return this.interactionMode;
+  }
+
+  public toggleInteractionMode(): CameraInteractionMode {
+    return this.setInteractionMode(this.interactionMode === 'pan' ? 'rotate' : 'pan');
+  }
+
+  private clampControlsTarget(): void {
+    const t = this.controls.target;
+    const clampedX = Math.max(-BOARD_HALF_SIZE, Math.min(BOARD_HALF_SIZE, t.x));
+    const clampedY = Math.max(0, Math.min(26, t.y));
+    const clampedZ = Math.max(-BOARD_HALF_SIZE, Math.min(BOARD_HALF_SIZE, t.z));
+    this.tmpClampDelta.set(clampedX - t.x, clampedY - t.y, clampedZ - t.z);
+    if (this.tmpClampDelta.lengthSq() > 0) {
+      this.controls.target.add(this.tmpClampDelta);
+      this.camera.position.add(this.tmpClampDelta);
+    }
+  }
+
   private attachEvents(): void {
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleWindowBlur);
     const el = this.renderer.domElement;
     el.addEventListener('pointerdown', this.handlePointerDown);
     el.addEventListener('pointerup', this.handlePointerUp);
+    el.addEventListener('pointercancel', this.handlePointerCancel);
     el.addEventListener('pointermove', this.handlePointerMove);
+    el.addEventListener('wheel', this.handleWheel, { passive: true });
+    el.addEventListener('dblclick', this.handleDoubleClick);
   }
 
   private getAspectScale(): number {
@@ -307,11 +526,11 @@ export class DalatSceneManager {
     this.animateCameraTo(this.controls.target.clone().add(offset), this.controls.target.clone(), 280);
   }
 
-  public setMobileSheetMode(sheetMode: 'peek' | 'half' | 'full'): void {
+  public setMobileSheetMode(sheetMode: 'peek' | 'half' | 'full', animateFraming = true): void {
     if (this.mobileSheetMode === sheetMode) return;
     this.mobileSheetMode = sheetMode;
     const isNarrow = (this.container.clientWidth || window.innerWidth) < 1024;
-    if (!isNarrow || this.tourActive) return;
+    if (!animateFraming || !isNarrow || this.tourActive) return;
     const f = this.isFlipped180 ? this.getFlip180Framing() : this.getDefault3DFraming();
     this.animateCameraTo(f.pos, f.target, 380);
   }
@@ -321,24 +540,137 @@ export class DalatSceneManager {
     const width = this.container.clientWidth || window.innerWidth;
     const height = this.container.clientHeight || window.innerHeight;
     const aspect = width / Math.max(1, height);
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
     this.camera.fov = aspect < 0.85 ? 48 : 42;
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(width, height);
-    if (!this.tourActive) {
-      const f = this.isFlipped180 ? this.getFlip180Framing() : this.getDefault3DFraming();
-      this.camera.position.copy(f.pos);
-      this.controls.target.copy(f.target);
+    if (this.composer) {
+      this.composer.setPixelRatio(pixelRatio);
+      this.composer.setSize(width, height);
+    }
+    if (this.casPass) {
+      this.casPass.uniforms.uResolution.value.set(
+        Math.max(1, Math.floor(width * pixelRatio)),
+        Math.max(1, Math.floor(height * pixelRatio))
+      );
     }
   };
 
+  private handleWheel = (): void => {
+    this.cameraAnim = null;
+    this.callbacks.onCanvasInteract?.();
+  };
+
+  private handleDoubleClick = (e: MouseEvent): void => {
+    if (this.isFlipped180 || this.tourActive) return;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointerNDC, this.camera);
+
+    // Ignore double-click on landmark pins so toggling a pin never jolts the camera
+    if (this.raycaster.intersectObjects(this.markersAndRoute.hitMeshes, false).length > 0) return;
+
+    const hits = this.raycaster.intersectObject(this.terrain.terrainMesh, false);
+    if (hits.length === 0) return;
+
+    this.stopTour();
+    const hitPt = hits[0].point;
+    const nextTarget = new THREE.Vector3(
+      Math.max(-BOARD_HALF_SIZE, Math.min(BOARD_HALF_SIZE, hitPt.x)),
+      Math.max(0, Math.min(26, hitPt.y)),
+      Math.max(-BOARD_HALF_SIZE, Math.min(BOARD_HALF_SIZE, hitPt.z))
+    );
+    const offset = this.camera.position.clone().sub(this.controls.target);
+    const nextDist = Math.max(this.controls.minDistance, offset.length() * 0.6);
+    offset.setLength(nextDist);
+    this.animateCameraTo(nextTarget.clone().add(offset), nextTarget, 380);
+  };
+
+  private handleKeyDown = (e: KeyboardEvent): void => {
+    const target = e.target;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      e.metaKey ||
+      e.ctrlKey ||
+      e.altKey
+    ) {
+      return;
+    }
+    if (DalatSceneManager.PAN_KEY_CODES.has(e.code)) {
+      if (e.code.startsWith('Arrow')) e.preventDefault();
+      this.heldPanKeys.add(e.code);
+      this.callbacks.onCanvasInteract?.();
+    }
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    this.heldPanKeys.delete(e.code);
+  };
+
+  private handleWindowBlur = (): void => {
+    this.heldPanKeys.clear();
+  };
+
   private handlePointerDown = (e: PointerEvent): void => {
+    this.isPointerDown = true;
+    this.didNotifyInteractThisDrag = false;
     this.pointerDownPos = { x: e.clientX, y: e.clientY };
     // Cancel scripted camera fly-through transitions when user grabs camera manually
     this.cameraAnim = null;
+
+    if (e.pointerType === 'touch') {
+      this.activeTouchIds.add(e.pointerId);
+      if (this.activeTouchIds.size > 1 && this.doubleTapZoomActive) {
+        this.doubleTapZoomActive = false;
+        this.controls.enabled = true;
+      } else if (this.activeTouchIds.size === 1) {
+        const now = performance.now();
+        const dt = now - this.lastTouchTapTime;
+        const dist = Math.hypot(e.clientX - this.lastTouchTapPos.x, e.clientY - this.lastTouchTapPos.y);
+        if (dt > 0 && dt < 320 && dist < 28) {
+          this.doubleTapZoomActive = true;
+          this.didDoubleTapZoom = true;
+          this.lastTouchY = e.clientY;
+          this.controls.enabled = false;
+          this.lastTouchTapTime = 0;
+          this.callbacks.onCanvasInteract?.();
+        } else {
+          this.didDoubleTapZoom = false;
+          this.lastTouchTapTime = now;
+          this.lastTouchTapPos = { x: e.clientX, y: e.clientY };
+        }
+      }
+    }
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
+    if (this.doubleTapZoomActive && e.pointerType === 'touch') {
+      const dy = e.clientY - this.lastTouchY;
+      this.lastTouchY = e.clientY;
+      const offset = this.tmpPanOffset.copy(this.camera.position).sub(this.controls.target);
+      const len = offset.length();
+      const nextLen = Math.max(
+        this.controls.minDistance,
+        Math.min(this.controls.maxDistance, len * Math.exp(dy * 0.0065))
+      );
+      offset.setLength(nextLen);
+      this.camera.position.copy(this.controls.target).add(offset);
+      return;
+    }
+
+    if (this.isPointerDown && !this.didNotifyInteractThisDrag) {
+      const moved = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
+      if (moved > 10) {
+        this.didNotifyInteractThisDrag = true;
+        this.callbacks.onCanvasInteract?.();
+      }
+    }
+
     if (this.isFlipped180) {
       this.renderer.domElement.style.cursor = 'grab';
       return;
@@ -353,14 +685,40 @@ export class DalatSceneManager {
       const id = hits[0].object.userData.landmarkId as string;
       this.callbacks.onPinHover?.(id);
     } else {
-      this.renderer.domElement.style.cursor = 'grab';
+      this.renderer.domElement.style.cursor = this.isPointerDown ? 'grabbing' : 'grab';
       this.callbacks.onPinHover?.(null);
     }
   };
 
+  private handlePointerCancel = (e: PointerEvent): void => {
+    this.isPointerDown = false;
+    this.didNotifyInteractThisDrag = false;
+    if (e.pointerType === 'touch') {
+      this.activeTouchIds.delete(e.pointerId);
+      if (this.doubleTapZoomActive) {
+        this.doubleTapZoomActive = false;
+        this.controls.enabled = true;
+      }
+    }
+  };
+
   private handlePointerUp = (e: PointerEvent): void => {
+    const wasDoubleTapZoom = this.didDoubleTapZoom;
+    this.isPointerDown = false;
+    this.didNotifyInteractThisDrag = false;
+    if (e.pointerType === 'touch') {
+      this.activeTouchIds.delete(e.pointerId);
+      if (this.doubleTapZoomActive) {
+        this.doubleTapZoomActive = false;
+        this.controls.enabled = true;
+      }
+      if (this.activeTouchIds.size === 0) {
+        this.didDoubleTapZoom = false;
+      }
+    }
+
     const moved = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
-    if (moved > 6 || this.isFlipped180) return; // Ignore orbit drags or clicks on underside blueprint
+    if (wasDoubleTapZoom || moved > 6 || this.isFlipped180) return; // Ignore orbit drags or clicks on underside blueprint
 
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -417,7 +775,7 @@ export class DalatSceneManager {
     this.fillLight.intensity = t.fillIntensity;
 
     const mistMat = this.mistPoints.material as THREE.PointsMaterial;
-    mistMat.opacity = mode === 'dawn' ? 0.28 : mode === 'night' ? 0.08 : mode === 'sunset' ? 0.16 : 0.13;
+    mistMat.opacity = mode === 'dawn' ? 0.18 : mode === 'night' ? 0.05 : mode === 'sunset' ? 0.11 : 0.06;
     mistMat.color.set(mode === 'sunset' ? '#ffd2b8' : mode === 'dawn' ? '#ffe8d6' : '#e0f2fe');
 
     this.waterAndRoads.setTimeOfDay(mode);
@@ -459,6 +817,7 @@ export class DalatSceneManager {
     } else {
       this.animateCameraTo(def.pos, def.target, 680);
     }
+    this.applyControlBindings();
     return this.is2D;
   }
 
@@ -481,6 +840,7 @@ export class DalatSceneManager {
       const f = this.getDefault3DFraming();
       this.animateCameraTo(f.pos, f.target, 920);
     }
+    this.applyControlBindings();
     return this.isFlipped180;
   }
 
@@ -495,6 +855,7 @@ export class DalatSceneManager {
       return;
     }
     this.is2D = false;
+    this.applyControlBindings();
     const f = this.getDefault3DFraming();
     this.animateCameraTo(f.pos, f.target, 720);
   }
@@ -635,6 +996,7 @@ export class DalatSceneManager {
       is2D: this.is2D,
       isFlipped180: this.isFlipped180,
       isAutoRotate: this.controls.autoRotate,
+      interactionMode: this.interactionMode,
     });
   }
 
@@ -697,6 +1059,37 @@ export class DalatSceneManager {
       }
     }
 
+    // Smooth WASD / Arrow-key panning along the XZ ground plane
+    if (this.heldPanKeys.size > 0 && !this.tourActive) {
+      this.cameraAnim = null;
+      this.tmpPanOffset.copy(this.camera.position).sub(this.controls.target);
+      const speed = Math.max(28, this.tmpPanOffset.length() * 0.72) * delta;
+      this.tmpPanForward.copy(this.controls.target).sub(this.camera.position);
+      this.tmpPanForward.y = 0;
+      if (this.tmpPanForward.lengthSq() < 1e-6) this.tmpPanForward.set(0, 0, -1);
+      else this.tmpPanForward.normalize();
+      this.tmpPanRight.crossVectors(this.tmpPanForward, DalatSceneManager.WORLD_UP).normalize();
+
+      this.tmpClampDelta.set(0, 0, 0);
+      if (this.heldPanKeys.has('ArrowUp') || this.heldPanKeys.has('KeyW')) {
+        this.tmpClampDelta.add(this.tmpPanForward);
+      }
+      if (this.heldPanKeys.has('ArrowDown') || this.heldPanKeys.has('KeyS')) {
+        this.tmpClampDelta.sub(this.tmpPanForward);
+      }
+      if (this.heldPanKeys.has('ArrowRight') || this.heldPanKeys.has('KeyD')) {
+        this.tmpClampDelta.add(this.tmpPanRight);
+      }
+      if (this.heldPanKeys.has('ArrowLeft') || this.heldPanKeys.has('KeyA')) {
+        this.tmpClampDelta.sub(this.tmpPanRight);
+      }
+      if (this.tmpClampDelta.lengthSq() > 0) {
+        this.tmpClampDelta.normalize().multiplyScalar(speed);
+        this.controls.target.add(this.tmpClampDelta);
+        this.camera.position.add(this.tmpClampDelta);
+      }
+    }
+
     // Subtle mist drift
     this.mistPoints.rotation.y = elapsed * 0.012;
 
@@ -705,7 +1098,14 @@ export class DalatSceneManager {
     this.markersAndRoute.update(elapsed);
 
     this.controls.update();
-    this.renderer.render(this.scene, this.camera);
+    if (!this.tourActive) {
+      this.clampControlsTarget();
+    }
+    if (this.highSharpnessEnabled && this.composer) {
+      this.composer.render(delta);
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
     this.projectLabels();
     this.emitTelemetry(now);
   };
@@ -714,10 +1114,16 @@ export class DalatSceneManager {
     this.isDisposed = true;
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('blur', this.handleWindowBlur);
     const el = this.renderer.domElement;
     el.removeEventListener('pointerdown', this.handlePointerDown);
     el.removeEventListener('pointerup', this.handlePointerUp);
+    el.removeEventListener('pointercancel', this.handlePointerCancel);
     el.removeEventListener('pointermove', this.handlePointerMove);
+    el.removeEventListener('wheel', this.handleWheel);
+    el.removeEventListener('dblclick', this.handleDoubleClick);
 
     this.controls.dispose();
     this.terrain.dispose();
@@ -726,6 +1132,14 @@ export class DalatSceneManager {
     this.markersAndRoute.dispose();
     this.mistPoints.geometry.dispose();
     (this.mistPoints.material as THREE.Material).dispose();
+    this.renderPass?.dispose();
+    this.outputPass?.dispose();
+    this.casPass?.dispose();
+    this.composer?.dispose();
+    this.renderPass = null;
+    this.outputPass = null;
+    this.casPass = null;
+    this.composer = null;
     this.renderer.dispose();
     el.remove();
   }
