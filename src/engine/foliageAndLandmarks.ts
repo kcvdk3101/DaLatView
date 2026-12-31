@@ -33,7 +33,14 @@ function createSeededRandom(seed: number): () => number {
  * - ~42 neat glasshouses along Vạn Thành & Sào Nam edges
  * - Đồi Cù lush park lawn, Cầu Ông Đạo bridge & bespoke landmark miniatures including Greenview Hotel (56 Khe Sanh)
  */
-export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
+export interface FoliageAndLandmarksOptions {
+  castInstancedShadows?: boolean;
+}
+
+export function buildFoliageAndLandmarks(
+  options?: FoliageAndLandmarksOptions
+): FoliageAndLandmarksResult {
+  const castInstancedShadows = options?.castInstancedShadows ?? true;
   const group = new THREE.Group();
   group.name = 'FoliageAndCityArchitecture';
 
@@ -129,9 +136,9 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
   wallInst.name = 'CityHouseWalls';
   const roofInst = new THREE.InstancedMesh(roofGeo, roofMat, HOUSE_COUNT);
   roofInst.name = 'CityHouseRoofs';
-  wallInst.castShadow = true;
+  wallInst.castShadow = castInstancedShadows;
   wallInst.receiveShadow = true;
-  roofInst.castShadow = true;
+  roofInst.castShadow = castInstancedShadows;
 
   const districtCenters: Array<{ lat: number; lng: number; spreadLat: number; spreadLng: number; weight: number }> = [
     // Khu Hòa Bình – Phan Đình Phùng – Chợ Đà Lạt (dense downtown)
@@ -250,7 +257,7 @@ export function buildFoliageAndLandmarks(): FoliageAndLandmarksResult {
   const trunkInst = new THREE.InstancedMesh(pineTrunkGeom, trunkMat, PINE_COUNT);
   const lowerInst = new THREE.InstancedMesh(pineLowerGeom, pineDarkMat, PINE_COUNT);
   const upperInst = new THREE.InstancedMesh(pineUpperGeom, pineLightMat, PINE_COUNT);
-  lowerInst.castShadow = true;
+  lowerInst.castShadow = castInstancedShadows;
 
   const pineZones: Array<{ lat: number; lng: number; radiusLat: number; radiusLng: number }> = [
     // South pine hills: Đồi Robin, Thiền Viện Trúc Lâm & Hồ Tuyền Lâm

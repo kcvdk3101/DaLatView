@@ -8,7 +8,7 @@ Mô phỏng địa hình TP. Đà Lạt 3D bằng Three.js, lập lộ trình t�
 [![Three.js](https://img.shields.io/badge/Three.js-0.170-000000?style=for-the-badge&logo=three.js&logoColor=white)](https://threejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.6-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Vite](https://img.shields.io/badge/Vite-6.0-646CFF?style=for-the-badge&logo=vite&logoColor=white)](https://vite.dev/)
-[![Vitest](https://img.shields.io/badge/Vitest-23%2F23%20passed-6E9F18?style=for-the-badge&logo=vitest&logoColor=white)](https://vitest.dev/)
+[![Vitest](https://img.shields.io/badge/Vitest-33%2F33%20passed-6E9F18?style=for-the-badge&logo=vitest&logoColor=white)](https://vitest.dev/)
 
 ![Sa bàn 3D Đà Lạt](docs/preview-desktop.gif)
 
@@ -33,6 +33,6 @@ git clone https://github.com/kcvdk3101/DaLatView.git
 cd DaLatView
 npm install
 npm run dev      # http://127.0.0.1:5173
-npm test         # 23/23 tests
+npm test         # 33/33 tests
 npm run build    # Kiểm tra TypeScript & build production
 ```

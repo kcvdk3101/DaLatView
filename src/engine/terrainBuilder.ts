@@ -117,12 +117,16 @@ vec3 tNorm = normalize(vTerrainLocalNormal);
 float tSlope = length(tNorm.xz);
 float tSlopeMask = smoothstep(0.03, 0.38, tSlope);
 
-// Cartographic hillshade & subtle highland micro-relief for stronger 3D slope volume
-float hillNdl = dot(tNorm, normalize(vec3(0.55, 0.62, 0.56)));
-float hillFactor = clamp(1.0 + (hillNdl - 0.56) * 0.46 * tSlopeMask, 0.76, 1.20);
+// Cartographic dual-azimuth hillshade & subtle sunlit ridge warmth for real DEM relief
+float hillPrimary = dot(tNorm, normalize(vec3(0.55, 0.58, 0.60)));
+float hillCross = dot(tNorm, normalize(vec3(-0.62, 0.50, 0.45)));
+float hillNdl = hillPrimary * 0.72 + hillCross * 0.28;
+float hillFactor = clamp(1.0 + (hillNdl - 0.52) * 0.62 * tSlopeMask, 0.70, 1.24);
 float micro = sin(vTerrainLocalPos.x * 0.65 + cos(vTerrainLocalPos.z * 0.58) * 1.4)
             * cos(vTerrainLocalPos.z * 0.72 - sin(vTerrainLocalPos.x * 0.51) * 1.2);
-diffuseColor.rgb *= hillFactor * (1.0 + micro * 0.035 * tSlopeMask);
+diffuseColor.rgb *= hillFactor * (1.0 + micro * 0.032 * tSlopeMask);
+float ridgeWarmth = smoothstep(0.56, 0.88, hillPrimary) * smoothstep(1485.0, 1620.0, vTerrainElevM) * tSlopeMask;
+diffuseColor.rgb += vec3(0.045, 0.034, 0.015) * ridgeWarmth;
 
 // Pixel-sharp two-tier topographic contours (50m minor, 150m major index)
 float contourSlopeGate = smoothstep(0.008, 0.035, tSlope);
@@ -484,8 +488,8 @@ function drawBlueprintCanvas(
       const gy = profY + 86;
       const gw = profW - 68;
       const gh = profH - 134;
-      const minE = 1360;
-      const maxE = 1620;
+      const minE = MIN_ELEV_M - 10;
+      const maxE = MAX_ELEV_M + 10;
 
       ctx.beginPath();
       ctx.moveTo(gx, gy + gh);
@@ -533,11 +537,11 @@ function drawBlueprintCanvas(
   ctx.fillText('BẮC ▲   ·   TP. ĐÀ LẠT, LÂM ĐỒNG', W - 96, H - 78);
 }
 
-export function buildDalatTerrain(): TerrainBuildResult {
+export function buildDalatTerrain(options?: { segments?: number }): TerrainBuildResult {
   const terrainGroup = new THREE.Group();
   terrainGroup.name = 'DalatTerrainBase';
 
-  const segs = 192;
+  const segs = options?.segments ?? 256;
   const size = TERRAIN_HALF_SIZE * 2;
   const geom = new THREE.PlaneGeometry(size, size, segs, segs);
   geom.rotateX(-Math.PI / 2);

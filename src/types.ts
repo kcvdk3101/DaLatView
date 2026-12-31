@@ -75,7 +75,7 @@ export interface PresetStopNote {
 
 export interface PresetRoadmap {
   id: string;
-  group: 'direction' | '3n2d';
+  group: '3n2d';
   badge: string;
   dayLabel?: string;
   title: string;

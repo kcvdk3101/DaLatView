@@ -8,6 +8,7 @@ import {
   PresetRoadmap,
   RoadPolyline,
 } from '../types';
+import { DALAT_DEM, sampleDemMeters } from './dalatDemData';
 
 /**
  * Enlarged Đà Lạt 3D sa bàn projection (216×216 terrain units) keeping every landmark
@@ -20,8 +21,8 @@ export const LNG_HALF_SPAN = 0.0365;
 export const BOARD_HALF_SIZE = 111;
 export const TERRAIN_HALF_SIZE = 108;
 
-export const MIN_ELEV_M = 1365;
-export const MAX_ELEV_M = 1615;
+export const MIN_ELEV_M = Math.floor(DALAT_DEM.minElevM);
+export const MAX_ELEV_M = Math.ceil(DALAT_DEM.maxElevM);
 export const MIN_WORLD_Y = 2.2;
 export const MAX_WORLD_Y = 22.0;
 
@@ -144,7 +145,7 @@ export const DALAT_LAKES: LakePolygon[] = [
   {
     id: 'lake-xuan-huong',
     name: 'Hồ Xuân Hương',
-    waterLevelM: 1475,
+    waterLevelM: 1492,
     points: [
       [11.9462, 108.4362],
       [11.9479, 108.4392],
@@ -166,7 +167,7 @@ export const DALAT_LAKES: LakePolygon[] = [
   {
     id: 'lake-tuyen-lam',
     name: 'Hồ Tuyền Lâm',
-    waterLevelM: 1396,
+    waterLevelM: 1397,
     points: [
       [11.9068, 108.4192],
       [11.9096, 108.4262],
@@ -182,7 +183,7 @@ export const DALAT_LAKES: LakePolygon[] = [
   {
     id: 'lake-than-tho',
     name: 'Hồ Than Thở',
-    waterLevelM: 1502,
+    waterLevelM: 1513,
     points: [
       [11.9612, 108.4748],
       [11.9617, 108.4796],
@@ -257,45 +258,8 @@ export function getLakeDistanceDeg(lat: number, lng: number): { lake: LakePolygo
   return { lake: bestLake, signedDist: bestSigned };
 }
 
-interface GaussianPeak {
-  lat: number;
-  lng: number;
-  ampM: number;
-  sigmaLat: number;
-  sigmaLng: number;
-}
-
-const TERRAIN_FEATURES: GaussianPeak[] = [
-  // Đồi Robin / Tháp Truyền Hình / Hẻm 63 Đống Đa
-  { lat: 11.9222, lng: 108.4415, ampM: 94, sigmaLat: 0.0085, sigmaLng: 0.0095 },
-  // Đồi Khe Sanh / Yên Thế / Dinh I (Trần Quang Diệu)
-  { lat: 11.9325, lng: 108.4762, ampM: 68, sigmaLat: 0.011, sigmaLng: 0.012 },
-  // Sào Nam / Túi Mơ To / 116 Hùng Vương (Cheo Veooo ridge)
-  { lat: 11.9455, lng: 108.4832, ampM: 62, sigmaLat: 0.012, sigmaLng: 0.011 },
-  // Đồi Dinh III
-  { lat: 11.9301, lng: 108.4295, ampM: 54, sigmaLat: 0.010, sigmaLng: 0.0105 },
-  // Đồi Cù gentle lawn
-  { lat: 11.9498, lng: 108.4442, ampM: 20, sigmaLat: 0.0065, sigmaLng: 0.008 },
-  // Hồ Tuyền Lâm depression
-  { lat: 11.9022, lng: 108.4265, ampM: -92, sigmaLat: 0.011, sigmaLng: 0.014 },
-];
-
 export function sampleElevationMeters(lat: number, lng: number): number {
-  let h = 1480;
-  h += (lat - CENTER_LAT) * 165;
-  h += (lng - CENTER_LNG) * 215;
-
-  for (const feat of TERRAIN_FEATURES) {
-    const dLat = lat - feat.lat;
-    const dLng = lng - feat.lng;
-    const q =
-      (dLat * dLat) / (2 * feat.sigmaLat * feat.sigmaLat) +
-      (dLng * dLng) / (2 * feat.sigmaLng * feat.sigmaLng);
-    h += feat.ampM * Math.exp(-q);
-  }
-
-  h += Math.sin(lat * 185 + lng * 120) * Math.cos(lng * 160 - lat * 105) * 9;
-  h += Math.sin(lat * 320 - lng * 280) * 3.5;
+  let h = sampleDemMeters(lat, lng);
 
   for (const lake of DALAT_LAKES) {
     const edgeDist = distanceToPolygonEdge(lat, lng, lake.points);
@@ -306,7 +270,7 @@ export function sampleElevationMeters(lat: number, lng: number): number {
     } else if (edgeDist < 0.0042) {
       const t = edgeDist / 0.0042;
       const smooth = t * t * (3 - 2 * t);
-      const shore = lake.waterLevelM + 3.5;
+      const shore = lake.waterLevelM + 2.5;
       h = shore + (h - shore) * smooth;
     }
   }
@@ -815,203 +779,95 @@ export const LANDMARK_MAP: Record<string, Landmark> = Object.fromEntries(
 );
 
 /**
- * 3N2Đ Master Motorbike Plan + 4 Cardinal Direction Loops.
+ * 3N2Đ Master Motorbike Plan optimized with Exact Held-Karp TSP over real Đà Lạt streets.
  * Strictly built from Greenview Hotel (56 Khe Sanh) + the user's EXACT 15 locations.
- * Across Day 1 + Day 2 + Day 3, ALL 15 places are covered with alternating Đi ↔ Ăn ↔ Uống.
+ * Across Day 1 + Day 2 + Day 3, ALL 15 places are covered with zero zigzagging.
  */
 export const PRESET_ROADMAPS: PresetRoadmap[] = [
-  // ==================== 3 NGÀY 2 ĐÊM ====================
+  // ==================== 3 NGÀY 2 ĐÊM (TỐI ƯU TSP) ====================
   {
     id: '3n2d-day1',
     group: '3n2d',
     badge: 'Ngày 1',
-    dayLabel: 'Ngày 1 · Trung tâm & Hướng Đông',
-    title: 'Ngày 1 · Hồ & Đông',
-    subtitle: 'Hồ Xuân Hương → Ri 79 → Dinh I → Hà Phương → Túi Mơ To → Cheo Veooo → Sữa Kem Brazil',
+    dayLabel: 'Ngày 1 · Đông & Trung tâm (17.0 km)',
+    title: 'Ngày 1 · Đông & Hồ',
+    subtitle: 'Dinh I → Cheo Veooo → Túi Mơ To → Ri 79 → Hà Phương → Sữa Kem Brazil → Hồ Xuân Hương',
     mode: 'motorbike',
     startMinutes: 7 * 60 + 30,
     stopIds: [
       HOME_HOTEL_ID,
-      'ho-xuan-huong',
-      'banh-mi-xiu-mai-ri-79',
       'dinh-1',
-      'banh-uot-long-ga-ha-phuong',
-      'tui-mo-to',
       'cheo-veooo',
+      'tui-mo-to',
+      'banh-mi-xiu-mai-ri-79',
+      'banh-uot-long-ga-ha-phuong',
       'sua-kem-brazil',
+      'ho-xuan-huong',
     ],
     stopNotes: {
-      'ho-xuan-huong': { period: 'morning', note: '[Đi] Dạo xe vòng bờ Hồ Xuân Hương đón nắng sớm' },
-      'banh-mi-xiu-mai-ri-79': { period: 'morning', note: '[Ăn] Ăn sáng bánh mì xíu mại Ri 79 nóng hổi' },
-      'dinh-1': { period: 'noon', note: '[Đi] Tham quan Dinh I Bảo Đại mát rượi dưới rừng thông' },
-      'banh-uot-long-ga-ha-phuong': { period: 'noon', note: '[Ăn] Ăn trưa bánh ướt lòng gà Hà Phương' },
-      'tui-mo-to': { period: 'afternoon', note: '[Uống] Thưởng trà chiều giữa vườn cúc họa mi' },
-      'cheo-veooo': { period: 'afternoon', note: '[Uống] Ngồi hiên gỗ Cheo Veooo đón hoàng hôn Đông' },
-      'sua-kem-brazil': { period: 'evening', note: '[Ăn tối nhẹ] Sữa kem Brazil & dạo Khu Hòa Bình' },
+      'dinh-1': { period: 'morning', note: '[Đi] Mở đầu gần KS tại Dinh I Bảo Đại mát rượi dưới rừng thông' },
+      'cheo-veooo': { period: 'morning', note: '[Uống] Cà phê sáng hiên gỗ Cheo Veooo yên tĩnh phía Đông' },
+      'tui-mo-to': { period: 'noon', note: '[Uống] Thưởng trà trưa nhẹ giữa vườn cúc họa mi Sào Nam' },
+      'banh-mi-xiu-mai-ri-79': { period: 'noon', note: '[Ăn] Nạp năng lượng bánh mì xíu mại Ri 79 (02 Thông Thiên Học)' },
+      'banh-uot-long-ga-ha-phuong': { period: 'afternoon', note: '[Ăn] Ghé Hà Phương thưởng thức bánh ướt lòng gà nóng dẻo' },
+      'sua-kem-brazil': { period: 'evening', note: '[Ăn tối nhẹ] Sữa kem Brazil & dạo phố Khu Hòa Bình về đêm' },
+      'ho-xuan-huong': { period: 'evening', note: '[Đi] Dạo vòng bờ Hồ Xuân Hương lộng gió trước khi về KS' },
     },
   },
   {
     id: '3n2d-day2',
     group: '3n2d',
     badge: 'Ngày 2',
-    dayLabel: 'Ngày 2 · Hướng Nam & Tây',
-    title: 'Ngày 2 · Nam & Tây',
-    subtitle: 'In The Forest → Tháp TH → Tường Hoa → Bánh căn 41 → Tuyền Lâm → Dinh III → Đông Cafe',
+    dayLabel: 'Ngày 2 · Tây & Nam (14.7 km)',
+    title: 'Ngày 2 · Tây & Nam',
+    subtitle: 'Đông Cafe → In The Forest → Bánh căn 41 → Dinh III → Tuyền Lâm → Tháp TH → Tường Hoa',
     mode: 'motorbike',
     startMinutes: 7 * 60 + 30,
     stopIds: [
       HOME_HOTEL_ID,
+      'dong-cafe',
       'in-the-forest',
+      'banh-can-41-yet-kieu',
+      'dinh-3',
+      'ho-tuyen-lam',
       'thap-truyen-hinh',
       'tuong-hoa-dong-da',
-      'banh-can-41-yet-kieu',
-      'ho-tuyen-lam',
-      'dinh-3',
-      'dong-cafe',
     ],
     stopNotes: {
-      'in-the-forest': { period: 'morning', note: '[Uống] Cà phê muối sáng sát KS tại 31D Khe Sanh' },
-      'thap-truyen-hinh': { period: 'morning', note: '[Đi] Check-in Tháp Truyền Hình 98,5m Đồi Robin' },
-      'tuong-hoa-dong-da': { period: 'morning', note: '[Đi] Chụp ảnh Tường Hoa Hẻm 63 Đống Đa' },
-      'banh-can-41-yet-kieu': { period: 'noon', note: '[Ăn] Ăn trưa Bánh căn 41 Yết Kiêu (bán tới 13h)' },
-      'ho-tuyen-lam': { period: 'afternoon', note: '[Đi] Dạo xe ven Hồ Tuyền Lâm xanh ngọc & nghỉ trưa' },
-      'dinh-3': { period: 'afternoon', note: '[Đi] Tản bộ Dinh III Bảo Đại dưới nắng chiều' },
-      'dong-cafe': { period: 'evening', note: '[Uống] Trà nóng chill tối tại 08 Yên Thế sát KS' },
+      'dong-cafe': { period: 'morning', note: '[Uống] Cà phê sáng yên tĩnh tại 08 Yên Thế sát KS' },
+      'in-the-forest': { period: 'morning', note: '[Uống] Ghé In The Forest (31D Khe Sanh) góc vườn gỗ' },
+      'banh-can-41-yet-kieu': { period: 'noon', note: '[Ăn] Ăn sáng muộn / trưa sớm Bánh căn 41 Yết Kiêu (tới 13h)' },
+      'dinh-3': { period: 'noon', note: '[Đi] Tham quan Dinh III Bảo Đại mát mẻ trên đồi thông Tây' },
+      'ho-tuyen-lam': { period: 'afternoon', note: '[Đi] Dạo xe ven Hồ Tuyền Lâm xanh ngọc & thư giãn chiều' },
+      'thap-truyen-hinh': { period: 'afternoon', note: '[Đi] Ngắm hoàng hôn Tháp Truyền Hình 98,5m Đồi Robin' },
+      'tuong-hoa-dong-da': { period: 'evening', note: '[Đi] Dạo Hẻm 63 Đống Đa & về thẳng Greenview Hotel' },
     },
   },
   {
     id: '3n2d-day3',
     group: '3n2d',
     badge: 'Ngày 3',
-    dayLabel: 'Ngày 3 · Trung Tâm & Thong thả',
+    dayLabel: 'Ngày 3 · Trung tâm thong thả (8.5 km)',
     title: 'Ngày 3 · Trung tâm',
-    subtitle: 'Hồ Xuân Hương → Ri 79 → Hà Phương → A Little Đà Lạt → Đông Cafe → Sữa Kem Brazil',
+    subtitle: 'Ri 79 → Hà Phương → A Little Đà Lạt → Sữa Kem Brazil → Hồ Xuân Hương → In The Forest',
     mode: 'motorbike',
     startMinutes: 7 * 60 + 30,
     stopIds: [
       HOME_HOTEL_ID,
-      'ho-xuan-huong',
       'banh-mi-xiu-mai-ri-79',
       'banh-uot-long-ga-ha-phuong',
       'a-little-da-lat',
-      'in-the-forest',
       'sua-kem-brazil',
+      'ho-xuan-huong',
+      'in-the-forest',
     ],
     stopNotes: {
-      'ho-xuan-huong': { period: 'morning', note: '[Đi] Vòng xe máy quanh Hồ Xuân Hương đón sương' },
-      'banh-mi-xiu-mai-ri-79': { period: 'morning', note: '[Ăn] Bữa sáng nóng hổi 02 Thông Thiên Học' },
-      'banh-uot-long-ga-ha-phuong': { period: 'noon', note: '[Ăn] Bánh ướt lòng gà Hà Phương trước giờ chiều' },
+      'banh-mi-xiu-mai-ri-79': { period: 'morning', note: '[Ăn] Bữa sáng nóng hổi bánh mì xíu mại Ri 79' },
+      'banh-uot-long-ga-ha-phuong': { period: 'noon', note: '[Ăn] Ăn trưa bánh ướt lòng gà Hà Phương ngay gần đó' },
       'a-little-da-lat': { period: 'afternoon', note: '[Đi] Check-in & chọn quà ở 38 Nguyễn Văn Trỗi' },
-      'in-the-forest': { period: 'afternoon', note: '[Uống] Cà phê thư giãn chiều tại 31D Khe Sanh' },
-      'sua-kem-brazil': { period: 'evening', note: '[Ăn] Ly sữa/kem tối ở 09 Khu Hòa Bình trước khi về' },
-    },
-  },
-
-  // ==================== 4 HƯỚNG ĐÔNG · TÂY · NAM · BẮC ====================
-  {
-    id: 'dir-east',
-    group: 'direction',
-    badge: 'Đông',
-    title: '🧭 Hướng Đông',
-    subtitle: 'In The Forest → Dinh I → Ri 79 → Túi Mơ To → Cheo Veooo → Đông Cafe',
-    mode: 'motorbike',
-    startMinutes: 7 * 60 + 30,
-    stopIds: [
-      HOME_HOTEL_ID,
-      'in-the-forest',
-      'dinh-1',
-      'banh-mi-xiu-mai-ri-79',
-      'tui-mo-to',
-      'cheo-veooo',
-      'dong-cafe',
-    ],
-    stopNotes: {
-      'in-the-forest': { period: 'morning', note: '[Uống] Cà phê sáng tại 31D Khe Sanh (sát KS)' },
-      'dinh-1': { period: 'morning', note: '[Đi] Tham quan Dinh I Bảo Đại (01 Trần Quang Diệu)' },
-      'banh-mi-xiu-mai-ri-79': { period: 'noon', note: '[Ăn] Ghé Ri 79 ăn xíu mại nóng nạp năng lượng' },
-      'tui-mo-to': { period: 'afternoon', note: '[Uống] Trà chiều tại 31 Phan Sào Nam' },
-      'cheo-veooo': { period: 'afternoon', note: '[Uống] Săn hoàng hôn tại 116 Hùng Vương' },
-      'dong-cafe': { period: 'evening', note: '[Uống] Chill tối ấm cúng tại 08 Yên Thế gần KS' },
-    },
-  },
-  {
-    id: 'dir-west',
-    group: 'direction',
-    badge: 'Tây',
-    title: '🧭 Hướng Tây',
-    subtitle: 'Bánh căn 41 Yết Kiêu → Dinh III → Hà Phương → A Little Đà Lạt → Sữa Kem Brazil',
-    mode: 'motorbike',
-    startMinutes: 7 * 60 + 30,
-    stopIds: [
-      HOME_HOTEL_ID,
-      'banh-can-41-yet-kieu',
-      'dinh-3',
-      'banh-uot-long-ga-ha-phuong',
-      'a-little-da-lat',
-      'ho-xuan-huong',
-      'sua-kem-brazil',
-    ],
-    stopNotes: {
-      'banh-can-41-yet-kieu': { period: 'morning', note: '[Ăn] Ăn sáng bánh căn giòn rụm 41 Yết Kiêu' },
-      'dinh-3': { period: 'morning', note: '[Đi] Tham quan Dinh III Bảo Đại đồi thông Tây' },
-      'banh-uot-long-ga-ha-phuong': { period: 'noon', note: '[Ăn] Ăn trưa bánh ướt lòng gà Hà Phương' },
-      'a-little-da-lat': { period: 'afternoon', note: '[Đi] Dạo A Little Đà Lạt (38 Nguyễn Văn Trỗi)' },
-      'ho-xuan-huong': { period: 'afternoon', note: '[Đi] Chạy xe ngắm hoàng hôn Hồ Xuân Hương' },
-      'sua-kem-brazil': { period: 'evening', note: '[Ăn] Thưởng thức sữa kem Brazil (09 Khu Hòa Bình)' },
-    },
-  },
-  {
-    id: 'dir-south',
-    group: 'direction',
-    badge: 'Nam',
-    title: '🧭 Hướng Nam',
-    subtitle: 'Đông Cafe → Tường Hoa → Tháp TH → Bánh căn 41 → Tuyền Lâm → Dinh III → Sữa Kem',
-    mode: 'motorbike',
-    startMinutes: 7 * 60 + 30,
-    stopIds: [
-      HOME_HOTEL_ID,
-      'dong-cafe',
-      'tuong-hoa-dong-da',
-      'thap-truyen-hinh',
-      'banh-can-41-yet-kieu',
-      'ho-tuyen-lam',
-      'dinh-3',
-      'sua-kem-brazil',
-    ],
-    stopNotes: {
-      'dong-cafe': { period: 'morning', note: '[Uống] Cà phê sáng yên tĩnh tại 08 Yên Thế' },
-      'tuong-hoa-dong-da': { period: 'morning', note: '[Đi] Check-in Tường Hoa Hẻm 63 Đống Đa' },
-      'thap-truyen-hinh': { period: 'morning', note: '[Đi] Ngắm Tháp Truyền Hình trên Đồi Robin' },
-      'banh-can-41-yet-kieu': { period: 'noon', note: '[Ăn] Ăn trưa sớm tại 41 Yết Kiêu (tới 13h)' },
-      'ho-tuyen-lam': { period: 'afternoon', note: '[Đi] Dạo xe & thư giãn mặt Hồ Tuyền Lâm' },
-      'dinh-3': { period: 'afternoon', note: '[Đi] Ghé Dinh III Bảo Đại trên đường về trung tâm' },
-      'sua-kem-brazil': { period: 'evening', note: '[Ăn] Sữa kem Brazil 09 Khu Hòa Bình về tối' },
-    },
-  },
-  {
-    id: 'dir-north',
-    group: 'direction',
-    badge: 'Bắc',
-    title: '🧭 Hướng Bắc',
-    subtitle: 'Ri 79 → Hồ Xuân Hương → Hà Phương → A Little Đà Lạt → Túi Mơ To → Sữa Kem',
-    mode: 'motorbike',
-    startMinutes: 7 * 60 + 30,
-    stopIds: [
-      HOME_HOTEL_ID,
-      'banh-mi-xiu-mai-ri-79',
-      'ho-xuan-huong',
-      'banh-uot-long-ga-ha-phuong',
-      'a-little-da-lat',
-      'tui-mo-to',
-      'sua-kem-brazil',
-    ],
-    stopNotes: {
-      'banh-mi-xiu-mai-ri-79': { period: 'morning', note: '[Ăn] Ăn sáng bánh mì xíu mại Ri 79 nóng hổi' },
-      'ho-xuan-huong': { period: 'morning', note: '[Đi] Vòng xe đón gió bờ Hồ Xuân Hương' },
-      'banh-uot-long-ga-ha-phuong': { period: 'noon', note: '[Ăn] Ăn trưa bánh ướt lòng gà Hà Phương' },
-      'a-little-da-lat': { period: 'afternoon', note: '[Đi] Ghé 38 Nguyễn Văn Trỗi chụp ảnh, mua quà' },
-      'tui-mo-to': { period: 'afternoon', note: '[Uống] Cà phê chiều giữa vườn cúc họa mi' },
-      'sua-kem-brazil': { period: 'evening', note: '[Ăn] Sữa kem Brazil (09 Khu Hòa Bình) buổi tối' },
+      'sua-kem-brazil': { period: 'evening', note: '[Ăn] Ly sữa/kem tối ở 09 Khu Hòa Bình nhộn nhịp' },
+      'ho-xuan-huong': { period: 'evening', note: '[Đi] Chạy xe vòng Hồ Xuân Hương hóng gió tối' },
+      'in-the-forest': { period: 'evening', note: '[Uống] Dừng cà phê chill sát KS (31D Khe Sanh) kết thúc tour' },
     },
   },
 ];

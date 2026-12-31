@@ -349,25 +349,182 @@ export function buildRoadmapSummary(
   };
 }
 
-function totalRouteCost(order: Landmark[]): number {
-  let dist = 0;
-  for (let i = 0; i < order.length - 1; i++) {
-    const a = order[i];
-    const b = order[i + 1];
-    dist += haversineKm(a.lat, a.lng, b.lat, b.lng);
-  }
-  // Prefer routes that loop cleanly back toward Greenview Hotel (index 0)
-  if (order.length > 2) {
-    dist += haversineKm(order[order.length - 1].lat, order[order.length - 1].lng, order[0].lat, order[0].lng) * 0.5;
+function computeStreetDistanceMatrix(stops: Landmark[]): number[][] {
+  const m = stops.length;
+  const dist: number[][] = Array.from({ length: m }, () => new Array<number>(m).fill(0));
+  for (let i = 0; i < m; i++) {
+    for (let j = 0; j < m; j++) {
+      if (i === j) continue;
+      const a = stops[i];
+      const b = stops[j];
+      const straight = Number(haversineKm(a.lat, a.lng, b.lat, b.lng).toFixed(2));
+      const street = computePolylineDistanceKm(findStreetPathLatLng(a, b));
+      dist[i][j] = Math.max(straight, street);
+    }
   }
   return dist;
 }
 
+function closedTourDistance(order: number[], dist: number[][]): number {
+  let total = 0;
+  const len = order.length;
+  for (let i = 0; i < len; i++) {
+    total += dist[order[i]][order[(i + 1) % len]];
+  }
+  return total;
+}
+
 /**
- * Optimizes visit order using Nearest-Neighbor + 2-Opt while always locking
- * Greenview Hotel (56 Khe Sanh) as the starting origin at index 0.
+ * Exact Held-Karp Dynamic Programming for closed round-trip TSP starting/ending at index 0.
+ * Optimal for n <= 12 non-origin stops (O(n^2 * 2^n), < 5ms).
  */
-export function optimizeRoadmapOrder(stops: Landmark[], lockFirstStop = true): Landmark[] {
+function solveHeldKarpClosedTour(dist: number[][]): number[] {
+  const n = dist.length - 1;
+  const totalMasks = 1 << n;
+  const dp = new Float64Array(totalMasks * n);
+  dp.fill(Infinity);
+  const parent = new Int8Array(totalMasks * n);
+  parent.fill(-1);
+
+  for (let i = 0; i < n; i++) {
+    dp[(1 << i) * n + i] = dist[0][i + 1];
+  }
+
+  for (let mask = 1; mask < totalMasks; mask++) {
+    const rowOff = mask * n;
+    for (let u = 0; u < n; u++) {
+      if ((mask & (1 << u)) === 0) continue;
+      const cur = dp[rowOff + u];
+      if (!Number.isFinite(cur)) continue;
+      for (let v = 0; v < n; v++) {
+        if ((mask & (1 << v)) !== 0) continue;
+        const nmask = mask | (1 << v);
+        const nd = cur + dist[u + 1][v + 1];
+        const idx = nmask * n + v;
+        if (nd < dp[idx]) {
+          dp[idx] = nd;
+          parent[idx] = u;
+        }
+      }
+    }
+  }
+
+  const fullMask = totalMasks - 1;
+  const fullOff = fullMask * n;
+  let bestCost = Infinity;
+  let last = 0;
+  for (let u = 0; u < n; u++) {
+    const cost = dp[fullOff + u] + dist[u + 1][0];
+    if (cost < bestCost) {
+      bestCost = cost;
+      last = u;
+    }
+  }
+
+  const tour: number[] = [];
+  let mask = fullMask;
+  let cur = last;
+  while (cur !== -1) {
+    tour.push(cur + 1);
+    const prev = parent[mask * n + cur];
+    mask ^= 1 << cur;
+    cur = prev;
+  }
+  tour.reverse();
+  return [0, ...tour];
+}
+
+/**
+ * Multi-Start Nearest-Neighbor + 2-Opt + Or-Opt (block sizes 1 & 2) for larger custom routes (n > 12).
+ */
+function solveHeuristicClosedTour(dist: number[][]): number[] {
+  const n = dist.length - 1;
+  let bestOrder: number[] = Array.from({ length: n + 1 }, (_, i) => i);
+  let bestCost = Infinity;
+
+  for (let first = 1; first <= n; first++) {
+    const visited = new Uint8Array(n + 1);
+    visited[0] = 1;
+    visited[first] = 1;
+    const order = [0, first];
+
+    while (order.length <= n) {
+      const last = order[order.length - 1];
+      let next = -1;
+      let nextDist = Infinity;
+      for (let cand = 1; cand <= n; cand++) {
+        if (visited[cand]) continue;
+        if (dist[last][cand] < nextDist) {
+          nextDist = dist[last][cand];
+          next = cand;
+        }
+      }
+      visited[next] = 1;
+      order.push(next);
+    }
+
+    let curCost = closedTourDistance(order, dist);
+    let improved = true;
+    let guard = 0;
+    while (improved && guard < 50) {
+      improved = false;
+      guard++;
+
+      // 2-Opt segment reversals (index 0 stays locked)
+      for (let i = 1; i < order.length - 1; i++) {
+        for (let j = i + 1; j < order.length; j++) {
+          const cand = [
+            ...order.slice(0, i),
+            ...order.slice(i, j + 1).reverse(),
+            ...order.slice(j + 1),
+          ];
+          const c = closedTourDistance(cand, dist);
+          if (c + 1e-6 < curCost) {
+            order.splice(0, order.length, ...cand);
+            curCost = c;
+            improved = true;
+          }
+        }
+      }
+
+      // Or-Opt relocations for 1-stop and 2-stop blocks (index 0 stays locked)
+      for (const blockSize of [1, 2]) {
+        for (let i = 1; i <= order.length - blockSize; i++) {
+          const block = order.slice(i, i + blockSize);
+          const rest = [...order.slice(0, i), ...order.slice(i + blockSize)];
+          for (let pos = 1; pos <= rest.length; pos++) {
+            if (pos === i) continue;
+            const cand = [...rest.slice(0, pos), ...block, ...rest.slice(pos)];
+            const c = closedTourDistance(cand, dist);
+            if (c + 1e-6 < curCost) {
+              order.splice(0, order.length, ...cand);
+              curCost = c;
+              improved = true;
+              break;
+            }
+          }
+          if (improved) break;
+        }
+        if (improved) break;
+      }
+    }
+
+    if (curCost < bestCost) {
+      bestCost = curCost;
+      bestOrder = order;
+    }
+  }
+
+  return bestOrder;
+}
+
+/**
+ * Optimizes round-trip visit order over real Đà Lạt street-graph distances:
+ * - Exact Held-Karp TSP DP for n <= 12 stops (guaranteed global minimum)
+ * - Multi-Start Nearest-Neighbor + 2-Opt + Or-Opt for n > 12 stops
+ * Always locks Greenview Hotel (56 Khe Sanh) as the starting/ending origin at index 0.
+ */
+export function optimizeRoadmapOrder(stops: Landmark[], _lockFirstStop = true): Landmark[] {
   const hotel = LANDMARK_MAP[HOME_HOTEL_ID];
   const baseStops =
     stops.length > 0 && stops[0].id === HOME_HOTEL_ID
@@ -378,46 +535,14 @@ export function optimizeRoadmapOrder(stops: Landmark[], lockFirstStop = true): L
 
   if (baseStops.length <= 2) return baseStops;
 
-  const remaining = [...baseStops];
-  const initialStart = remaining.shift()!;
-  const route: Landmark[] = [initialStart];
-  while (remaining.length > 0) {
-    const last = route[route.length - 1];
-    let bestIdx = 0;
-    let bestDist = Infinity;
-    for (let i = 0; i < remaining.length; i++) {
-      const d = haversineKm(last.lat, last.lng, remaining[i].lat, remaining[i].lng);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = i;
-      }
-    }
-    route.push(remaining.splice(bestIdx, 1)[0]);
-  }
+  const dist = computeStreetDistanceMatrix(baseStops);
+  const nonOriginCount = baseStops.length - 1;
+  const bestIdxOrder =
+    nonOriginCount <= 12
+      ? solveHeldKarpClosedTour(dist)
+      : solveHeuristicClosedTour(dist);
 
-  const startIdx = lockFirstStop ? 1 : 0;
-  let improved = true;
-  let guard = 0;
-  while (improved && guard < 40) {
-    improved = false;
-    guard++;
-    const currentDist = totalRouteCost(route);
-    for (let i = startIdx; i < route.length - 1; i++) {
-      for (let j = i + 1; j < route.length; j++) {
-        const candidate = [
-          ...route.slice(0, i),
-          ...route.slice(i, j + 1).reverse(),
-          ...route.slice(j + 1),
-        ];
-        if (totalRouteCost(candidate) + 0.001 < currentDist) {
-          route.splice(0, route.length, ...candidate);
-          improved = true;
-        }
-      }
-    }
-  }
-
-  return route;
+  return bestIdxOrder.map((idx) => baseStops[idx]);
 }
 
 export function encodeRoadmapHash(
@@ -526,15 +651,6 @@ export function formatFull3N2DMarkdown(): string {
     appendSummarySection(lines, sum, `${day.title} — ${day.subtitle}`);
     lines.push('---');
     lines.push('');
-  }
-
-  lines.push('# Phụ Lục: Lộ Trình Theo 4 Hướng Đông · Tây · Nam · Bắc');
-  lines.push('');
-  const dirs = PRESET_ROADMAPS.filter((p) => p.group === 'direction');
-  for (const d of dirs) {
-    const stops = d.stopIds.map((id) => LANDMARK_MAP[id]).filter(Boolean);
-    const sum = buildRoadmapSummary(stops, d.startMinutes, d.mode, d.stopNotes);
-    appendSummarySection(lines, sum, `${d.title} — ${d.subtitle}`);
   }
 
   return lines.join('\n');

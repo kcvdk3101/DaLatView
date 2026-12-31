@@ -16,8 +16,12 @@ import {
 } from '../types';
 import { buildFoliageAndLandmarks } from './foliageAndLandmarks';
 import { buildMarkersAndRoute } from './markersAndRoute';
+import { AdaptiveFpsController, QualityProfile, resolveQualityProfile } from './qualityProfile';
 import { buildDalatTerrain } from './terrainBuilder';
 import { buildWaterAndRoads } from './waterAndRoads';
+
+export { AdaptiveFpsController, resolveQualityProfile } from './qualityProfile';
+export type { QualityProfile } from './qualityProfile';
 
 interface SkyTheme {
   bg: string;
@@ -158,6 +162,8 @@ export class DalatSceneManager {
   private outputPass: OutputPass | null = null;
   private casPass: ShaderPass | null = null;
   private highSharpnessEnabled = false;
+  private qualityProfile: QualityProfile;
+  private adaptiveFps: AdaptiveFpsController;
 
   private boardGroup: THREE.Group;
   private hemiLight: THREE.HemisphereLight;
@@ -238,7 +244,13 @@ export class DalatSceneManager {
       width < 1024 ||
       Boolean(window.matchMedia?.('(pointer: coarse)').matches) ||
       /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    this.qualityProfile = resolveQualityProfile(isMobile, window.devicePixelRatio || 1);
+    const pixelRatio = this.qualityProfile.maxDpr;
+    this.adaptiveFps = new AdaptiveFpsController(
+      this.qualityProfile.minDpr,
+      this.qualityProfile.maxDpr,
+      pixelRatio
+    );
 
     this.camera = new THREE.PerspectiveCamera(aspect < 0.85 ? 48 : 42, aspect, 0.5, 1600);
     const frame = this.getDefault3DFraming();
@@ -277,8 +289,10 @@ export class DalatSceneManager {
     this.sunLight = new THREE.DirectionalLight(dayTheme.sunColor, dayTheme.sunIntensity);
     this.sunLight.position.set(...dayTheme.sunPos);
     this.sunLight.castShadow = true;
-    const shadowMapSize = isMobile ? 1024 : 2048;
-    this.sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
+    this.sunLight.shadow.mapSize.set(
+      this.qualityProfile.shadowMapSize,
+      this.qualityProfile.shadowMapSize
+    );
     this.sunLight.shadow.camera.near = 40;
     this.sunLight.shadow.camera.far = 350;
     const d = 120;
@@ -304,9 +318,11 @@ export class DalatSceneManager {
     this.boardGroup.name = 'DalatMaquetteBoard';
     this.scene.add(this.boardGroup);
 
-    this.terrain = buildDalatTerrain();
+    this.terrain = buildDalatTerrain({ segments: this.qualityProfile.terrainSegments });
     this.waterAndRoads = buildWaterAndRoads();
-    this.foliageAndLandmarks = buildFoliageAndLandmarks();
+    this.foliageAndLandmarks = buildFoliageAndLandmarks({
+      castInstancedShadows: this.qualityProfile.castInstancedShadows,
+    });
     this.markersAndRoute = buildMarkersAndRoute();
 
     this.boardGroup.add(
@@ -318,7 +334,7 @@ export class DalatSceneManager {
     );
 
     // Desktop defaults to WebGL2 MSAA EffectComposer + OutputPass + subtle FidelityFX CAS
-    this.highSharpnessEnabled = !isMobile && this.renderer.capabilities.isWebGL2;
+    this.highSharpnessEnabled = this.qualityProfile.enableCas && this.renderer.capabilities.isWebGL2;
     if (this.highSharpnessEnabled) {
       this.initPostProcessing(width, height, pixelRatio);
     }
@@ -366,12 +382,29 @@ export class DalatSceneManager {
       if (!this.composer) {
         const width = this.container.clientWidth || window.innerWidth;
         const height = this.container.clientHeight || window.innerHeight;
-        const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+        const pixelRatio = this.adaptiveFps.getCurrentDpr();
         this.initPostProcessing(width, height, pixelRatio);
       }
       this.highSharpnessEnabled = true;
     } else {
       this.highSharpnessEnabled = false;
+    }
+  }
+
+  private applyPixelRatio(dpr: number, width?: number, height?: number): void {
+    const w = width ?? (this.container.clientWidth || window.innerWidth);
+    const h = height ?? (this.container.clientHeight || window.innerHeight);
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.setSize(w, h);
+    if (this.composer) {
+      this.composer.setPixelRatio(dpr);
+      this.composer.setSize(w, h);
+    }
+    if (this.casPass) {
+      this.casPass.uniforms.uResolution.value.set(
+        Math.max(1, Math.floor(w * dpr)),
+        Math.max(1, Math.floor(h * dpr))
+      );
     }
   }
 
@@ -540,22 +573,14 @@ export class DalatSceneManager {
     const width = this.container.clientWidth || window.innerWidth;
     const height = this.container.clientHeight || window.innerHeight;
     const aspect = width / Math.max(1, height);
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    const pixelRatio = Math.min(
+      Math.min(window.devicePixelRatio || 1, this.qualityProfile.maxDpr),
+      this.adaptiveFps.getCurrentDpr()
+    );
     this.camera.fov = aspect < 0.85 ? 48 : 42;
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(pixelRatio);
-    this.renderer.setSize(width, height);
-    if (this.composer) {
-      this.composer.setPixelRatio(pixelRatio);
-      this.composer.setSize(width, height);
-    }
-    if (this.casPass) {
-      this.casPass.uniforms.uResolution.value.set(
-        Math.max(1, Math.floor(width * pixelRatio)),
-        Math.max(1, Math.floor(height * pixelRatio))
-      );
-    }
+    this.applyPixelRatio(pixelRatio, width, height);
   };
 
   private handleWheel = (): void => {
@@ -1004,7 +1029,12 @@ export class DalatSceneManager {
     if (this.isDisposed) return;
     this.rafId = requestAnimationFrame(this.animate);
 
-    const delta = Math.min(0.05, this.clock.getDelta());
+    const rawDelta = this.clock.getDelta();
+    const delta = Math.min(0.05, rawDelta);
+    const adaptive = this.adaptiveFps.recordFrame(rawDelta);
+    if (adaptive.changed) {
+      this.applyPixelRatio(adaptive.dpr);
+    }
     const elapsed = this.clock.elapsedTime;
     const now = performance.now();
 

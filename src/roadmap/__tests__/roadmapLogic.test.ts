@@ -105,7 +105,7 @@ describe('User-curated 15 Đà Lạt places + Greenview Hotel (Đồi Hòn Bồ 
   });
 });
 
-describe('3N2Đ & 4-Direction motorbike roadmaps anchored at 56 Khe Sanh', () => {
+describe('3N2Đ TSP-optimized motorbike roadmaps anchored at 56 Khe Sanh', () => {
   it('always locks Greenview Hotel as index 0 origin', () => {
     expect(ensureHotelOrigin(['dinh-1', 'tui-mo-to'])[0]).toBe(HOME_HOTEL_ID);
     const opt = optimizeRoadmapOrder([
@@ -116,14 +116,12 @@ describe('3N2Đ & 4-Direction motorbike roadmaps anchored at 56 Khe Sanh', () =>
     expect(opt[0].id).toBe(HOME_HOTEL_ID);
   });
 
-  it('covers all 15 remaining user places across 3N2Đ and exports markdown without Hòn Bồ', () => {
-    const days = PRESET_ROADMAPS.filter((p) => p.group === '3n2d');
-    const dirs = PRESET_ROADMAPS.filter((p) => p.group === 'direction');
-    expect(days.length).toBe(3);
-    expect(dirs.length).toBe(4);
+  it('keeps only 3N2Đ presets (no Hướng presets), covers all 15 user places, and exports clean markdown', () => {
+    expect(PRESET_ROADMAPS.length).toBe(3);
+    expect(PRESET_ROADMAPS.every((p) => p.group === '3n2d')).toBe(true);
 
     const coveredAcross3N2D = new Set<string>();
-    for (const d of days) d.stopIds.forEach((id) => coveredAcross3N2D.add(id));
+    for (const d of PRESET_ROADMAPS) d.stopIds.forEach((id) => coveredAcross3N2D.add(id));
     for (const id of EXACT_USER_IDS) expect(coveredAcross3N2D.has(id)).toBe(true);
 
     for (const preset of PRESET_ROADMAPS) {
@@ -139,6 +137,11 @@ describe('3N2Đ & 4-Direction motorbike roadmaps anchored at 56 Khe Sanh', () =>
       expect(periods.has('evening')).toBe(true);
       expect(sum.returnToHotelLeg).not.toBeNull();
       expect(buildMultiStopGoogleMapsUrl(stops, 'motorbike')).toContain('travelmode=two-wheeler');
+
+      // Preset stop order matches global street-graph optimum within 0.5 km
+      const optimal = optimizeRoadmapOrder(stops, true);
+      const optSum = buildRoadmapSummary(optimal, preset.startMinutes, preset.mode, preset.stopNotes);
+      expect(Math.abs(sum.totalDistanceKm - optSum.totalDistanceKm)).toBeLessThanOrEqual(0.5);
     }
 
     const hash = encodeRoadmapHash(['dinh-1', 'tui-mo-to'], 'motorbike', 450, '3n2d-day1');
@@ -149,8 +152,59 @@ describe('3N2Đ & 4-Direction motorbike roadmaps anchored at 56 Khe Sanh', () =>
     const md = formatFull3N2DMarkdown();
     expect(md).toContain('Greenview Hotel — 56 Khe Sanh');
     expect(md).not.toContain('Hòn Bồ');
+    expect(md).not.toContain('Phụ Lục: Lộ Trình Theo 4 Hướng');
     expect(md).toContain('Sữa Kem Brazil');
     expect(md).toContain('Cheo Veooo');
+  });
+
+  it('dramatically shortens Day 1 zigzagging route via exact Held-Karp TSP (> 35% reduction)', () => {
+    const oldDay1 = [
+      HOME_HOTEL_ID,
+      'ho-xuan-huong',
+      'banh-mi-xiu-mai-ri-79',
+      'dinh-1',
+      'banh-uot-long-ga-ha-phuong',
+      'tui-mo-to',
+      'cheo-veooo',
+      'sua-kem-brazil',
+    ].map((id) => LANDMARK_MAP[id]);
+    const before = buildRoadmapSummary(oldDay1, 450, 'motorbike');
+    const opt = optimizeRoadmapOrder(oldDay1, true);
+    const after = buildRoadmapSummary(opt, 450, 'motorbike');
+
+    expect(opt[0].id).toBe(HOME_HOTEL_ID);
+    expect(opt.length).toBe(oldDay1.length);
+    expect(after.totalDistanceKm).toBeLessThan(before.totalDistanceKm * 0.65);
+  });
+
+  it('optimizes full 16-stop custom route (n = 15 > 12) via Multi-Start NN + 2-Opt + Or-Opt', () => {
+    const zigzagIds = [
+      HOME_HOTEL_ID,
+      'ho-tuyen-lam',
+      'banh-mi-xiu-mai-ri-79',
+      'cheo-veooo',
+      'banh-can-41-yet-kieu',
+      'tui-mo-to',
+      'thap-truyen-hinh',
+      'a-little-da-lat',
+      'dinh-1',
+      'dinh-3',
+      'banh-uot-long-ga-ha-phuong',
+      'tuong-hoa-dong-da',
+      'ho-xuan-huong',
+      'sua-kem-brazil',
+      'in-the-forest',
+      'dong-cafe',
+    ];
+    const zigzagStops = zigzagIds.map((id) => LANDMARK_MAP[id]);
+    const before = buildRoadmapSummary(zigzagStops, 450, 'motorbike');
+    const opt = optimizeRoadmapOrder(zigzagStops, true);
+    const after = buildRoadmapSummary(opt, 450, 'motorbike');
+
+    expect(opt[0].id).toBe(HOME_HOTEL_ID);
+    expect(opt.length).toBe(16);
+    expect(new Set(opt.map((s) => s.id)).size).toBe(16);
+    expect(after.totalDistanceKm).toBeLessThan(before.totalDistanceKm * 0.6);
   });
 });
 

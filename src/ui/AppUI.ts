@@ -659,24 +659,6 @@ export class AppUI {
       presets.appendChild(btn);
     });
 
-    const sep = document.createElement('div');
-    sep.className = 'strip-sep';
-    presets.appendChild(sep);
-
-    const gdLabel = document.createElement('span');
-    gdLabel.className = 'strip-tag';
-    gdLabel.textContent = 'Hướng:';
-    presets.appendChild(gdLabel);
-
-    PRESET_ROADMAPS.filter((p) => p.group === 'direction').forEach((p) => {
-      const btn = document.createElement('button');
-      btn.className = `preset-btn ${s.activePresetId === p.id ? 'active' : ''}`;
-      btn.title = `${p.title} — ${p.subtitle}`;
-      btn.textContent = p.badge;
-      btn.onclick = () => this.handlers.onApplyPreset(p.id);
-      presets.appendChild(btn);
-    });
-
     this.topBarEl.append(rowTop, presets);
   }
 
